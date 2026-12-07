@@ -5,6 +5,9 @@ _dev/
 # personal data: meeting links contain passcodes
 meetings.json
 config.json
+local.json
+meeting-list.json
+meeting-list.json.lock
 
 # build output (build.bat): the installer ends up in dist/
 build/

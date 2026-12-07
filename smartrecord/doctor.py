@@ -85,13 +85,27 @@ def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
     except OSError as exc:
         add(FAIL, "Recordings folder", f"{folder}: {exc}")
 
-    meetings = config.load_meetings()
-    missing = [m.id for m in meetings if not scheduler.is_installed(m.id)]
-    if missing:
-        add(WARN, "Scheduled meetings", f"{len(missing)} task(s) missing in Task Scheduler: "
-            f"{', '.join(missing)}. Click 'Repair schedule' (or run: smartrecord sync).")
+    shown = scheduler.view(cfg)
+    where = config.list_file(cfg)
+    if shown.problem:
+        add(WARN, "Meeting list", f"{where}: {shown.problem}. Recordings use this computer's own copies.")
     else:
-        add(OK, "Scheduled meetings", f"{len(meetings)} meeting(s), all registered in Task Scheduler")
+        names = ", ".join(shown.computers) or "none yet"
+        add(OK, "Meeting list", f"{where} ({len(shown.meetings)} meeting(s); computers: {names})")
+    try:
+        recorded = config.load_local().copies
+    except config.ListError as exc:
+        add(FAIL, "Scheduled meetings", str(exc))
+    else:
+        installed = set(scheduler.installed_ids())
+        missing = [m.title for m in recorded.values()
+                   if m.id not in installed and scheduler.next_start(m) is not None]
+        if missing:
+            add(WARN, "Scheduled meetings", f"{len(missing)} meeting(s) recorded here have no Windows entry: "
+                f"{', '.join(missing)}. Click 'Repair schedule' (or run: smartrecord sync).")
+        else:
+            add(OK, "Scheduled meetings", f"{len(recorded)} meeting(s) recorded on this computer, all registered "
+                "in the Task Scheduler")
 
     add(INFO, "At meeting time",
         "The PC must be on (sleep is fine if 'Allow wake timers' is enabled in Power Options) and "

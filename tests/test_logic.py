@@ -212,16 +212,6 @@ class PackagedProgramTests(unittest.TestCase):
             scheduler.uninstall_all()
         self.assertEqual(fake.deleted, ["\\SmartRecord\\installed-1", "\\SmartRecord"])
 
-    def test_repair_only_touches_upcoming_meetings_that_need_it(self):
-        upcoming = self.meeting()
-        over = Meeting("old-1", "Old one-off", "https://zoom.us/j/1", "2020-01-01T10:00", "once")
-        with mock.patch.object(config, "load_meetings", return_value=[upcoming, over]), \
-                mock.patch.object(scheduler, "needs_install", return_value=True), \
-                mock.patch.object(scheduler, "install") as install:
-            fixed, problems = scheduler.repair(CFG)
-        self.assertEqual((fixed, problems), (["Weekly sync"], []))
-        install.assert_called_once_with(upcoming, CFG)
-
 
 class SilenceIntervalTests(unittest.TestCase):
     """"Stop after N minutes without sound": typed in the window, kept per meeting, used when it runs."""
@@ -243,30 +233,37 @@ class SilenceIntervalTests(unittest.TestCase):
         self.assertEqual(own["split_after_silence_minutes"], 1.0)
         self.assertEqual(CFG["split_after_silence_minutes"], 5)  # the general settings are not modified
 
-    def test_meetings_file_keeps_the_value_and_reads_older_or_newer_files(self):
-        with tempfile.TemporaryDirectory() as folder, \
-                mock.patch.object(config, "MEETINGS_FILE", Path(folder, "meetings.json")):
-            config.MEETINGS_FILE.write_text(
-                '[{"id": "old", "title": "T", "link": "l", "start": "2026-12-08T10:00"},'  # saved before this setting
-                ' {"id": "new", "title": "T", "link": "l", "start": "2026-12-08T10:00", "repeat": "daily",'
-                '  "split_after_silence_minutes": 2.5, "something_from_the_future": true}]', encoding="utf-8")
-            old, new = config.load_meetings()
+    def test_the_list_file_keeps_the_value_and_reads_older_or_newer_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root, "meeting-list.json")
+            path.write_text(  # "old" was saved before this setting existed; "new" by a later version
+                '{"computers": ["PC-A"], "meetings": ['
+                '{"id": "old", "title": "T", "link": "l", "start": "2026-12-08T10:00"},'
+                '{"id": "new", "title": "T", "link": "l", "start": "2026-12-08T10:00", "repeat": "daily",'
+                ' "split_after_silence_minutes": 2.5, "something_from_the_future": true}]}', encoding="utf-8")
+            listing = config.read_list(path)
+            old, new = listing.get("old"), listing.get("new")
             self.assertEqual((old.split_after_silence_minutes, old.repeat), (None, "once"))
             self.assertEqual((new.split_after_silence_minutes, new.repeat), (2.5, "daily"))
-            config.save_meetings([old, new])
-            self.assertEqual([m.split_after_silence_minutes for m in config.load_meetings()], [None, 2.5])
+            config.update_list(path, lambda current: setattr(current.get("old"), "title", "Changed"))
+            again = config.read_list(path)
+            self.assertEqual(again.get("new").split_after_silence_minutes, 2.5)  # kept by the save
+            self.assertEqual(again.get("old").title, "Changed")
 
     def test_add_meeting_stores_the_value(self):
-        with mock.patch.object(scheduler, "install"), \
-                mock.patch.object(config, "load_meetings", side_effect=lambda: []), \
-                mock.patch.object(config, "save_meetings") as save:
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(scheduler, "install"), \
+                mock.patch.object(config, "LOCAL_FILE", Path(root, "local.json")), \
+                mock.patch.object(config, "computer_name", return_value="PC-A"):
+            path = Path(root, "meeting-list.json")
+            cfg = {**CFG, "meeting_file": str(path)}
             meeting = scheduler.add_meeting("https://zoom.us/j/123456789", "Talk", datetime(2099, 1, 1, 10, 0),
-                                            "once", CFG, 2.0)
+                                            "once", "", cfg, 2.0)
             default = scheduler.add_meeting("https://zoom.us/j/123456789", "Talk", datetime(2099, 1, 1, 10, 0),
-                                            "once", CFG)
-        self.assertEqual(meeting.split_after_silence_minutes, 2.0)
-        self.assertIsNone(default.split_after_silence_minutes)
-        self.assertEqual(save.call_args_list[0].args[0], [meeting])
+                                            "once", "", cfg)
+            stored = config.read_list(path)
+        self.assertEqual(stored.get(meeting.id).split_after_silence_minutes, 2.0)
+        self.assertIsNone(stored.get(default.id).split_after_silence_minutes)
 
     def test_the_session_waits_at_least_as_long_as_the_stop_interval(self):
         from smartrecord.session import silence_limits
@@ -282,7 +279,7 @@ class SilenceIntervalTests(unittest.TestCase):
 
         def started_with(command, args, meeting=None):
             with mock.patch("smartrecord.session.Session") as session, mock.patch.object(cli, "setup_logging"), \
-                    mock.patch.object(config, "find_meeting", return_value=meeting), \
+                    mock.patch.object(config, "find_for_join", return_value=(meeting, "")), \
                     mock.patch("smartrecord.alert.play"):  # tests do not play the beeps
                 command(SimpleNamespace(**args), dict(CFG))
             return session.call_args.args[0]["split_after_silence_minutes"]

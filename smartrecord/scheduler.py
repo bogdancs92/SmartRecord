@@ -1,18 +1,23 @@
-"""Scheduling through the Windows Task Scheduler.
+"""Windows Task Scheduler entries, and the meetings this computer records.
 
-Each meeting becomes a task "\\SmartRecord\\<id>" that runs `SmartRecord.exe join <id>` (from the sources:
-`pythonw -m smartrecord join <id>`) a few minutes before the meeting, even if SmartRecord is closed, and
-wakes the PC from sleep if needed.
+Each meeting assigned to this computer has a task "SmartRecord\\<id>" that runs `SmartRecord.exe join <id>` a few
+minutes before the meeting, even if SmartRecord is closed, and wakes the PC from sleep if needed. The meeting list is
+one file shared between computers (config.py): `refresh` keeps this computer's tasks in step with it, and writes into
+it what this computer did, so that the other computers see (orange or green) whether it has each meeting.
 """
 from __future__ import annotations
 
+import contextlib
 import csv
+import functools
+import logging
 import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from xml.sax.saxutils import escape, unescape
@@ -20,6 +25,7 @@ from xml.sax.saxutils import escape, unescape
 from . import config
 from .config import Meeting
 
+log = logging.getLogger(__name__)
 TASK_FOLDER = "SmartRecord"
 GUI_EXE = "SmartRecord.exe"  # the windowed program: no console window when Task Scheduler starts it
 REPEATS = {
@@ -201,7 +207,7 @@ def is_installed(meeting_id: str) -> bool:
 
 
 def installed_ids() -> list[str]:
-    """Ids of every SmartRecord task registered right now (also those whose meeting was deleted)."""
+    """Ids of every SmartRecord task registered right now (also those whose meeting is no longer listed)."""
     result = _schtasks("/Query", "/FO", "CSV", "/NH")
     prefix = task_name("")
     names = (row[0] for row in csv.reader(result.stdout.splitlines()) if row)
@@ -225,7 +231,7 @@ def starts_this_program(meeting_id: str) -> bool:
 
 def uninstall_all() -> list[str]:
     """Removes the tasks that start this copy of SmartRecord (the uninstaller does this): the meetings stay
-    listed and `sync` registers them again. Tasks of another copy, e.g. run from the sources, are left alone."""
+    recorded here and `sync` registers them again. Tasks of another copy, e.g. run from the sources, are left alone."""
     removed = [meeting_id for meeting_id in installed_ids() if starts_this_program(meeting_id)]
     for meeting_id in removed:
         uninstall(meeting_id)
@@ -239,26 +245,37 @@ def needs_install(meeting: Meeting) -> bool:
     return not starts_this_program(meeting.id)
 
 
-def repair(cfg: dict) -> tuple[list[str], list[str]]:
-    """Re-registers the upcoming meetings whose task is missing or outdated: (titles repaired, problems).
+# -- the meeting list and this computer's entries --------------------------------------------------------------------
 
-    Happens after a reinstall, when the program folder was moved, or when a cleanup tool removed the tasks.
-    """
-    fixed: list[str] = []
-    problems: list[str] = []
-    for meeting in config.load_meetings():
-        if next_start(meeting) is None or not needs_install(meeting):
-            continue
-        try:
-            install(meeting, cfg)
-            fixed.append(meeting.title)
-        except SchedulerError as exc:
-            problems.append(f"{meeting.title}: {exc}")
-    return fixed, problems
+def _plan(meeting: Meeting) -> tuple:
+    """What a Windows entry is made from: when one of these changes, the entry is registered again."""
+    return meeting.title, meeting.link, meeting.start, meeting.repeat, meeting.split_after_silence_minutes
 
 
-def add_meeting(link: str, title: str, start: datetime, repeat: str, cfg: dict,
+def delivery(meeting: Meeting) -> tuple[str, str]:
+    """Whether the computer a meeting is assigned to has it: ("received", text) once that computer scheduled it,
+    ("waiting", text) until then, ("done", text) when the meeting is over."""
+    if next_start(meeting) is None:
+        return "done", "Done"
+    computer = meeting.computer
+    if computer and config.same_computer(meeting.received_by, computer):
+        return "received", f"{computer} has it"
+    if not computer:
+        return "waiting", "No computer chosen"
+    if meeting.problem:
+        return "waiting", f"{computer} could not schedule it: {meeting.problem}"
+    return "waiting", f"Waiting for {computer}"
+
+
+def _unknown_computer(name: str) -> ValueError:
+    return ValueError(f"{name} does not use this meeting list yet. Open SmartRecord on it once, with this file chosen "
+                      "in Settings.")
+
+
+def add_meeting(link: str, title: str, start: datetime, repeat: str, computer: str, cfg: dict,
                 split_after_silence_minutes: float | None = None) -> Meeting:
+    """Adds a meeting to the list, to be recorded by `computer`. When that is this computer it is scheduled at once
+    (green); another computer schedules it the next time it looks at the list (orange until then)."""
     if repeat not in REPEATS:
         raise ValueError(f"repeat must be one of: {', '.join(REPEATS)}")
     if not link.strip():
@@ -266,29 +283,200 @@ def add_meeting(link: str, title: str, start: datetime, repeat: str, cfg: dict,
     if repeat == "once" and start <= datetime.now():
         raise ValueError(f"{start:%Y-%m-%d %H:%M} is in the past.")
     title = title.strip() or "Meeting"
+    me = config.computer_name()
+    here = not computer.strip() or config.same_computer(computer, me)
     meeting = Meeting(config.new_meeting_id(title), title, link.strip(), start.isoformat(timespec="minutes"), repeat,
-                      split_after_silence_minutes)
-    install(meeting, cfg)
-    meetings = config.load_meetings()
-    meetings.append(meeting)
-    config.save_meetings(meetings)
+                      split_after_silence_minutes, computer=me if here else computer.strip())
+    path = config.list_file(cfg)
+    listing = config.read_list(path)  # the list must be reachable before anything is scheduled
+    if not here:
+        known = listing.computer_named(meeting.computer)
+        if known is None:
+            raise _unknown_computer(meeting.computer)
+        meeting.computer = known
+
+    def add(current: config.MeetingList) -> None:
+        if not here and current.computer_named(meeting.computer) is None:
+            raise _unknown_computer(meeting.computer)
+        current.add_computer(me)
+        current.meetings.append(meeting)
+
+    if here:
+        install(meeting, cfg)
+        meeting.received_by = me
+    try:
+        if here:
+            config.remember(meeting)
+        config.update_list(path, add)
+    except (config.ListError, ValueError):
+        if here:
+            uninstall(meeting.id)
+            with contextlib.suppress(config.ListError):
+                config.forget(meeting.id)
+        raise
     return meeting
 
 
-def remove_meeting(meeting_id: str) -> bool:
-    meetings = config.load_meetings()
-    remaining = [m for m in meetings if m.id != meeting_id]
-    uninstall(meeting_id)
-    config.save_meetings(remaining)
-    return len(remaining) != len(meetings)
+def assign(meeting_id: str, computer: str, cfg: dict) -> None:
+    """Chooses the computer that records a meeting. It goes back to orange: the new computer schedules it the next
+    time it looks at the list (this computer does it at once when it is the new one, and drops its own entry when it
+    was the old one)."""
+    me = config.computer_name()
+
+    def change(current: config.MeetingList) -> None:
+        meeting = current.get(meeting_id)
+        if meeting is None:
+            raise ValueError("This meeting is not in the meeting list (it was removed).")
+        name = current.computer_named(computer)
+        if name is None:
+            raise _unknown_computer(computer)
+        if next_start(meeting) is None:
+            raise ValueError(f"'{meeting.title}' is over: there is nothing left to record.")
+        current.add_computer(me)
+        if not config.same_computer(meeting.computer, name):
+            meeting.computer, meeting.received_by, meeting.problem = name, "", ""
+
+    config.update_list(config.list_file(cfg), change)
+    problems = refresh(cfg, verify=False).problems  # this computer's own part, at once
+    if problems:
+        raise SchedulerError("\n".join(problems))
+
+
+def remove_meeting(meeting_id: str, cfg: dict) -> bool:
+    """Deletes a meeting from the list: no computer records it after that (each drops its entry the next time it looks
+    at the list). Returns False if the list had no such meeting. Raises ListError (having changed nothing) if the
+    list cannot be reached."""
+    me = config.computer_name()
+    existed: list[bool] = []
+
+    def take_off(current: config.MeetingList) -> None:
+        existed.append(current.get(meeting_id) is not None)
+        current.meetings = [m for m in current.meetings if m.id != meeting_id]
+        current.add_computer(me)
+
+    config.update_list(config.list_file(cfg), take_off)
+    if meeting_id in config.load_local().copies:
+        config.forget(meeting_id)
+        uninstall(meeting_id)
+    return existed[0]
 
 
 def sync(cfg: dict) -> list[str]:
-    """Re-creates the task of every meeting (after moving the folder or changing join_early_minutes)."""
+    """Re-creates the Windows entry of every meeting scheduled here (after moving SmartRecord, or after changing
+    join_early_minutes). Works without the meeting list. Returns the problems."""
     problems = []
-    for meeting in config.load_meetings():
+    for meeting in config.load_local().copies.values():
         try:
             install(meeting, cfg)
         except SchedulerError as exc:
-            problems.append(f"{meeting.id}: {exc}")
+            problems.append(f"{meeting.title}: {exc}")
     return problems
+
+
+@dataclass
+class View:
+    """What the window and `smartrecord list` show."""
+
+    meetings: list[Meeting]  # the list; this computer's own copies while the list cannot be read
+    computers: list[str]  # the computers that use the list
+    problem: str = ""  # why the list is not read right now ("" = it is read)
+
+    def state(self, meeting: Meeting) -> tuple[str, str]:
+        """("received" | "waiting" | "done" | "unknown", text): see delivery(). Nothing is known while the list cannot
+        be read."""
+        return ("unknown", "") if self.problem else delivery(meeting)
+
+
+def view(cfg: dict) -> View:
+    try:
+        listing = config.read_list(config.list_file(cfg))
+    except config.ListError as exc:
+        try:
+            own = sorted(config.load_local().copies.values(), key=lambda m: m.start)
+        except config.ListError:
+            own = []
+        return View(own, [config.computer_name()], str(exc))
+    return View(sorted(listing.meetings, key=lambda m: m.start), sorted(listing.computers, key=str.casefold))
+
+
+@dataclass
+class Refresh:
+    """What a look at the meeting list changed on this computer."""
+
+    new: list[str] = field(default_factory=list)  # titles scheduled here because they were assigned to this computer
+    dropped: list[str] = field(default_factory=list)  # titles whose entry was removed (given away, or taken off the list)
+    fixed: list[str] = field(default_factory=list)  # titles whose Windows entry was missing and is registered again
+    problems: list[str] = field(default_factory=list)
+    unreachable: str = ""  # why the list cannot be read right now (then nothing was changed)
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.new or self.dropped or self.fixed)
+
+
+def _report(me: str, outcomes: dict[str, str], current: config.MeetingList) -> None:
+    """Writes into the list what this computer found: that it uses the list, and for each meeting assigned to it that
+    it has the meeting (received_by) or why it could not schedule it (problem)."""
+    current.add_computer(me)
+    for meeting in current.meetings:
+        if meeting.id in outcomes and config.same_computer(meeting.computer, me):  # not given away in the meantime
+            if outcomes[meeting.id]:
+                meeting.problem = outcomes[meeting.id]
+            else:
+                meeting.received_by, meeting.problem = me, ""
+
+
+def refresh(cfg: dict, verify: bool = True) -> Refresh:
+    """What this computer does each time it looks at the meeting list (when the window opens, on Refresh, and every
+    minute): schedules the meetings assigned to it, drops its entries for meetings given to another computer or taken
+    off the list, and writes into the list what it did. Nothing is changed while the list cannot be read.
+    verify=False does not check that each Windows entry still exists (one Task Scheduler query per meeting): the
+    every-minute look does not need to."""
+    result = Refresh()
+    path = config.list_file(cfg)
+    try:
+        local = config.load_local()
+        listing = config.read_list(path)
+    except config.ListError as exc:
+        result.unreachable = str(exc)
+        return result
+    me = config.computer_name()
+    mine = {m.id: m for m in listing.meetings if config.same_computer(m.computer, me)}
+    for meeting_id in [i for i in local.copies if i not in mine]:  # given to another computer, or taken off the list
+        result.dropped.append(local.copies.pop(meeting_id).title)
+        if starts_this_program(meeting_id):
+            uninstall(meeting_id)
+    outcomes: dict[str, str] = {}  # for each meeting of this computer: "" = scheduled, otherwise why not
+    for meeting in mine.values():
+        if next_start(meeting) is None:  # over: nothing to schedule (an entry that exists stays)
+            continue
+        saved = local.copies.get(meeting.id)
+        try:
+            if saved is None or _plan(saved) != _plan(meeting):
+                install(meeting, cfg)
+                (result.new if saved is None else result.fixed).append(meeting.title)
+            elif verify and needs_install(meeting):
+                install(meeting, cfg)
+                result.fixed.append(meeting.title)
+            local.copies[meeting.id] = meeting
+            outcomes[meeting.id] = ""
+        except SchedulerError as exc:
+            outcomes[meeting.id] = str(exc)
+            result.problems.append(f"{meeting.title}: {exc}")
+
+    def says_so(meeting: Meeting) -> bool:  # the list already holds what this computer found
+        outcome = outcomes.get(meeting.id)
+        if outcome is None:
+            return True
+        if outcome:
+            return meeting.problem == outcome
+        return not meeting.problem and config.same_computer(meeting.received_by, me)
+
+    try:
+        if result.changed:
+            config.save_local(local)
+        if listing.computer_named(me) is None or not all(says_so(m) for m in mine.values()):
+            config.update_list(path, functools.partial(_report, me, outcomes))
+    except config.ListError as exc:
+        result.problems.append(str(exc))
+    return result

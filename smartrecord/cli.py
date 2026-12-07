@@ -40,10 +40,14 @@ def silence_option(text: str) -> float:
 
 def cmd_add(args, cfg) -> int:
     start = scheduler.parse_when(args.at)
-    meeting = scheduler.add_meeting(args.link, args.title, start, args.repeat, cfg, args.silence)
-    print(f"Scheduled '{meeting.title}' ({scheduler.REPEATS[meeting.repeat]}), "
-          f"first start {start:%a %Y-%m-%d %H:%M}; SmartRecord joins "
-          f"{cfg['join_early_minutes']:g} min early. id: {meeting.id}")
+    meeting = scheduler.add_meeting(args.link, args.title, start, args.repeat, args.computer, cfg, args.silence)
+    print(f"Added '{meeting.title}' ({scheduler.REPEATS[meeting.repeat]}), first start "
+          f"{start:%a %Y-%m-%d %H:%M}, to be recorded by {meeting.computer}. id: {meeting.id}")
+    if config.same_computer(meeting.computer, config.computer_name()):
+        print(f"It is scheduled on this computer, which joins {cfg['join_early_minutes']:g} min early.")
+    else:
+        print(f"{meeting.computer} schedules it the next time it looks at the list (every minute while SmartRecord "
+              "is open there). `smartrecord list` shows when it has it.")
     if args.silence is not None:
         print(f"The recording stops after {args.silence:g} min without sound.")
     note = links.resolve(meeting.link, cfg).note
@@ -53,36 +57,68 @@ def cmd_add(args, cfg) -> int:
 
 
 def cmd_list(args, cfg) -> int:
-    meetings = config.load_meetings()
-    if not meetings:
+    shown = scheduler.view(cfg)
+    if shown.problem:
+        print(f"The meeting list is not read right now ({shown.problem}). Showing this computer's meetings.")
+    if not shown.meetings:
         print("No scheduled meetings.")
-    for meeting in sorted(meetings, key=lambda m: scheduler.next_start(m) or datetime.max):
+    for meeting in sorted(shown.meetings, key=lambda m: scheduler.next_start(m) or datetime.max):
         upcoming = scheduler.next_start(meeting)
         when = f"{upcoming:%a %Y-%m-%d %H:%M}" if upcoming else "done"
-        missing = "" if scheduler.is_installed(meeting.id) else "  [task missing: run sync]"
-        print(f"{meeting.id:32} {when:20} {scheduler.REPEATS[meeting.repeat]:13} {meeting.title}{missing}")
+        print(f"{meeting.id:32} {when:20} {scheduler.REPEATS[meeting.repeat]:13} {meeting.title}")
         silence = meeting.split_after_silence_minutes
         stops = f"   [stops after {silence:g} min without sound]" if silence is not None else ""
         print(f"{'':32} {links.redact(meeting.link)}{stops}")
+        state, text = shown.state(meeting)
+        colour = {"received": "green", "waiting": "orange", "done": "done"}.get(state)
+        if colour:
+            print(f"{'':32} [{colour}] {text}")
+    if shown.computers:
+        print("Computers using this list:", ", ".join(shown.computers))
     return 0
 
 
 def cmd_remove(args, cfg) -> int:
-    if scheduler.remove_meeting(args.id):
-        print("Removed", args.id)
+    if scheduler.remove_meeting(args.id, cfg):
+        print("Removed", args.id, "from the meeting list.")
         return 0
     print("No meeting with id", args.id)
     return 1
 
 
+def cmd_assign(args, cfg) -> int:
+    scheduler.assign(args.id, args.computer, cfg)
+    print(f"{args.id} is assigned to {args.computer}: orange until that computer has it (green).")
+    return 0
+
+
+def cmd_refresh(args, cfg) -> int:
+    """What the window does every minute: look at the list, schedule what is assigned to this computer."""
+    result = scheduler.refresh(cfg)
+    if result.unreachable:
+        print(f"The meeting list cannot be read: {result.unreachable}")
+        return 1
+    for label, titles in (("Scheduled here", result.new), ("Registered again", result.fixed),
+                          ("No longer recorded here", result.dropped)):
+        for title in titles:
+            print(f"{label}: {title}")
+    for problem in result.problems:
+        print("Problem:", problem)
+    if not (result.changed or result.problems):
+        print("Nothing to change on this computer.")
+    return 1 if result.problems else 0
+
+
 def cmd_join(args, cfg) -> int:
     from .session import Session
 
-    meeting = config.find_meeting(args.id)
+    meeting, note = config.find_for_join(args.id, cfg)
     setup_logging(meeting.title if meeting else f"unknown-{args.id}")
     if meeting is None:
-        log.error("No scheduled meeting with id %s (was it removed?)", args.id)
+        log.error("Not recorded: no meeting %s (%s)", args.id, note or "not in the meeting list")
         return 1
+    if note:
+        log.warning("Recording '%s' anyway: %s", meeting.title, note)
     log.info("Scheduled meeting '%s' starting", meeting.title)
     alert.play()  # the beeps come before the session listens, so they are not recorded
     return Session(config.for_meeting(cfg, meeting), meeting.title, meeting.link).run()
@@ -139,14 +175,15 @@ def cmd_sync(args, cfg) -> int:
     problems = scheduler.sync(cfg)
     for problem in problems:
         print("Problem:", problem)
-    print(f"Re-registered {len(config.load_meetings()) - len(problems)} meeting(s).")
+    count = len(config.load_local().copies)
+    print(f"Re-registered {count - len(problems)} of the {count} meeting(s) recorded on this computer.")
     return 1 if problems else 0
 
 
 def cmd_unschedule(args, cfg) -> int:
     removed = scheduler.uninstall_all()
     print(f"Removed {len(removed)} entr{'y' if len(removed) == 1 else 'ies'} that start this copy of SmartRecord "
-          "from the Task Scheduler. The meetings stay in the list; 'sync' registers them again.")
+          "from the Task Scheduler. The meetings stay recorded here; 'sync' registers them again.")
     others = scheduler.installed_ids()
     if others:
         print(f"Left {len(others)} entr{'y' if len(others) == 1 else 'ies'} of another copy of SmartRecord alone.")
@@ -161,9 +198,9 @@ def cmd_gui(args, cfg) -> int:
 
 
 COMMANDS = {
-    "gui": cmd_gui, "add": cmd_add, "list": cmd_list, "remove": cmd_remove, "join": cmd_join,
-    "record": cmd_record, "stop": cmd_stop, "meter": cmd_meter, "doctor": cmd_doctor, "sync": cmd_sync,
-    "unschedule": cmd_unschedule,
+    "gui": cmd_gui, "add": cmd_add, "list": cmd_list, "remove": cmd_remove, "assign": cmd_assign,
+    "refresh": cmd_refresh, "join": cmd_join, "record": cmd_record, "stop": cmd_stop, "meter": cmd_meter,
+    "doctor": cmd_doctor, "sync": cmd_sync, "unschedule": cmd_unschedule,
 }
 
 
@@ -182,17 +219,23 @@ def build_parser() -> argparse.ArgumentParser:
         return p
 
     command("gui", "open the window (default)")
-    p = command("add", "schedule a meeting")
+    p = command("add", "add a meeting to the meeting list, to be recorded by one computer")
     p.add_argument("link", help="meeting link (Zoom, Teams, Meet, ...)")
     p.add_argument("--at", required=True, help="start time: '2026-12-08 14:00', '08/12/2026 14:00' or '14:00'")
     p.add_argument("--title", default="", help="name used for the recording files")
     p.add_argument("--repeat", choices=list(scheduler.REPEATS), default="once")
+    p.add_argument("--computer", default="", metavar="NAME",
+                   help="the computer that records it (default: this computer)")
     p.add_argument("--silence", type=silence_option, metavar="MINUTES",
                    help="stop recording after this many minutes without sound (default: the setting in config.json)")
-    command("list", "show scheduled meetings")
-    p = command("remove", "delete a scheduled meeting")
+    command("list", "show the meeting list: which computer records each meeting, and whether it has it yet")
+    p = command("remove", "delete a meeting from the meeting list (for every computer)")
     p.add_argument("id")
-    p = command("join", "join and record a scheduled meeting now (used by Task Scheduler)")
+    p = command("assign", "choose the computer that records a meeting")
+    p.add_argument("id")
+    p.add_argument("computer", help="a computer that uses the list (see `list`)")
+    command("refresh", "look at the meeting list now and schedule what is assigned to this computer")
+    p = command("join", "join and record a meeting now (used by Task Scheduler)")
     p.add_argument("id")
     p = command("record", "join a link now and record it; without a link, record the meeting you are in")
     p.add_argument("link", nargs="?")
@@ -205,7 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = command("meter", "show live sound levels per app, to check or tune sound_threshold")
     p.add_argument("--seconds", type=float, default=30)
     command("doctor", "check the setup")
-    command("sync", "re-create all Task Scheduler entries (after moving the folder or editing settings)")
+    command("sync", "re-create this computer's Windows entries (after moving the folder or editing settings)")
     command("unschedule", "remove this copy's entries from the Task Scheduler (the uninstaller does this)")
     return parser
 
@@ -218,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = config.apply_overrides(config.load_config(), getattr(args, "set", []))
         return COMMANDS[command](args, cfg)
-    except (ValueError, scheduler.SchedulerError) as exc:
+    except (ValueError, scheduler.SchedulerError, config.ListError) as exc:
         log.error("%s", exc)
         return 2
     except Exception:  # noqa: BLE001 - under pythonw this is the only trace left

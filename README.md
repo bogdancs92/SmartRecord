@@ -33,7 +33,7 @@ doing; **double-click** it to open the SmartRecord window, where *Stop recording
      **Run anyway**. (Only a code-signing certificate removes that warning.)
    - Update: run a newer installer. Settings and meetings are kept.
    - Uninstall: Windows Settings > Apps. It also removes the meetings from the Windows Task Scheduler and
-     asks whether to delete your settings and meeting list. Recordings are never deleted.
+     asks whether to delete your settings, meeting list and logs. Recordings and a shared meeting list file are never deleted.
    - Where things are: settings, meeting list and logs in `%LOCALAPPDATA%\SmartRecord`; recordings in
      `Videos\SmartRecord`. `SmartRecord-cli.exe` (install folder) is the command-line version.
    - If the program is reinstalled or its folder is moved, the window registers the meetings with
@@ -68,30 +68,40 @@ Click **Check setup** in the window (or run `SmartRecord doctor`) to verify ever
 Open **SmartRecord** from the Start menu (from the source code: double-click **`SmartRecord.bat`**):
 
 - Paste the meeting **link**, give it a **title** (used for the file name), set the **date/time**
-  and **repeat** (once, every day, Mon-Fri, every week, every 2 weeks), then click **Schedule**.
-  You can close the window; the recording still happens.
+  and **repeat** (once, every day, Mon-Fri, every week, every 2 weeks), choose the computer that records it
+  (**Recorded by**: this one, or another computer that uses the same meeting list), then click **Schedule**.
+  You can close the window; the recording still happens. The dot in front of the meeting is **green** when the
+  computer that records it has it, **orange** until then (see
+  [Several computers](#several-computers-the-shared-meeting-list)).
 - **Stop after N min without sound**: after this much silence the recording is saved (cut 15 seconds after
   the last sound) and SmartRecord stops listening: nothing more is recorded, and Zoom stays open. It starts at
   the general value (5, the `split_after_silence_minutes` setting) and applies to the recording or meeting you
   start or schedule with the form; the list shows it per meeting. Use a short value (1-2) for a video, and a
   value longer than the longest pause for a meeting. From 0.5 to 180 minutes.
 - **Join & record now**: joins the pasted link immediately.
-- **Record selected now**: runs a scheduled meeting immediately.
+- **Record selected now (this PC)**: joins the selected meeting immediately, on this computer.
 - **Stop recording**: saves the file and stops. You stay in the meeting.
 - **Icon next to the clock**: shown during a session, whether Task Scheduler or you started it. A red dot
   means recording, an amber ring means waiting for sound (or saving the file). Hover for the details,
   double-click to open this window and press *Stop recording*. Windows may put a new icon behind the **^**
   arrow: drag it next to the clock once and it stays there. `"tray_icon": false` in `config.json` switches it off.
-- **Recordings / Logs / Settings**: open the recordings folder, the log files, `config.json`.
-- **Repair schedule**: re-creates the Windows tasks. Use it after moving the SmartRecord folder
-  or changing `join_early_minutes`.
+- **Recordings / Logs**: open the recordings folder and the log files.
+- **Settings**: chooses the file that holds the meeting list (see below); *Other settings* opens `config.json`.
+- **Selected meeting is recorded by ... Change**: gives the selected meeting to another computer. **Remove
+  selected** deletes it from the list for every computer. **Refresh** looks at the list now (it is also looked at
+  every minute).
+- **Repair schedule**: re-creates the Windows tasks of the meetings scheduled on this PC. Use it after moving the
+  SmartRecord folder or changing `join_early_minutes`.
 
 The same from a terminal opened in the SmartRecord folder (in PowerShell, type `.\SmartRecord`; with the
 installed program, use `SmartRecord-cli.exe` in its folder instead of `SmartRecord`):
 
 ```bat
 SmartRecord add "https://us02web.zoom.us/j/81234567890?pwd=..." --at "2026-12-08 14:00" --title "Weekly sync" --repeat weekly
+SmartRecord add "https://zoom.us/j/..." --at "2026-12-08 14:00" --title "Weekly sync" --computer OFFICE-PC
 SmartRecord list
+SmartRecord assign weekly-sync-3f2a1b OFFICE-PC
+SmartRecord refresh
 SmartRecord remove weekly-sync-3f2a1b
 SmartRecord add "https://zoom.us/j/..." --at "2026-12-08 14:00" --title "Long talk" --silence 10
 SmartRecord record "https://zoom.us/j/..." --title "Ad-hoc call"
@@ -102,17 +112,49 @@ SmartRecord meter
 SmartRecord doctor
 ```
 
-`record <link>` joins and records now. `record --app zoom.exe` (no link) records the meeting you
+`list` shows the meeting list, the computer that records each meeting, and whether it has it yet (`[green]` or
+`[orange]`); `assign` chooses another computer for a meeting; `refresh` does what the window does every minute
+(schedules what is assigned to this computer); `remove` deletes a meeting for every computer. `record <link>` joins and records now. `record --app zoom.exe` (no link) records the meeting you
 are already in. `meter` shows the live sound level of each app. Dates also accept
 `08/12/2026 14:00` (day first) or just `14:00` (today, or tomorrow if already past). Any setting
 can be changed for one run with `--set key=value`. Put links in quotes: they contain `&`.
 
+## Several computers: the shared meeting list
+
+Everything is in **one file**, the meeting list. Choose it in **Settings** (for example `\\NAS\Share\meeting-list.json`:
+the same file on each computer; it is created if it does not exist). It holds the **computers** that use it and the
+**meetings**. Without a shared file, the list stays on this PC.
+
+- **You choose which computer records each meeting**: in the **Recorded by** box when you schedule it, or later with
+  **Selected meeting is recorded by ... Change**.
+- **Orange / green dot.** Orange: the chosen computer has not got the meeting yet. Green: it has scheduled it in the
+  Windows Task Scheduler. Grey: the meeting is over. The **Status** column says which: *Waiting for PC-B*,
+  *PC-B has it*, or why PC-B could not schedule it.
+- **Every computer looks at the file every minute** (and when you click **Refresh**), while SmartRecord is open on
+  it. It schedules the meetings assigned to it, drops the ones given to another computer or removed, and writes into
+  the file what it did. The dots on the other computers then change at their next look: orange to green when a
+  computer got a meeting, green to orange when you give a meeting to another one.
+- **A computer only answers while SmartRecord is open on it** (the window can stay minimized). A meeting scheduled
+  earlier is recorded even when the window is closed, but a *new* assignment, or a change, waits for the window of
+  that computer to look at the list. That is what an orange dot means.
+- If the file cannot be reached (network down, another computer off), recordings still happen: each computer keeps its
+  own copy of the meetings it scheduled. Nothing is changed on this PC while the list cannot be read.
+- Changing the file in **Settings** starts the new file as a copy of the current list, if it does not exist yet. An
+  existing file is used as it is.
+- **Remove selected** deletes a meeting from the list; each computer drops its entry at its next look.
+- A meeting that is over stays in the list (grey) until you remove it. It is not recorded again.
+- Changes are made one computer at a time (a small `.lock` file next to the list), always on the latest content of the
+  file, so two computers never lose each other's changes. The file is plain JSON: you can read it, and remove a
+  computer that no longer exists from its `computers` list by hand.
+
 ## Settings (`config.json`)
 
-The **Settings** button opens the file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
+The **Settings** button of the window chooses the meeting list file. Its *Other settings* button opens the
+file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
 
 | Setting | Default | Meaning |
 |---|---|---|
+| `meeting_file` | `""` = list kept on this PC (`meeting-list.json`) | The meeting list file, which every computer can reach (choose it with **Settings** in the window) |
 | `recordings_dir` | `""` = `Videos\SmartRecord` | Where files are saved |
 | `display_name` | `""` | Name shown in Zoom if you are not signed in |
 | `join_early_minutes` | `2` | How early to join (click *Repair schedule* after changing) |
@@ -147,6 +189,10 @@ The **Settings** button opens the file (installed program: `%LOCALAPPDATA%\Smart
   so the scheduled one can be joined.
 - If a session crashed, unfinished pieces are kept in `Videos\SmartRecord\_temp`. The `.mkv`
   (video) and `.mka` (sound) files there play in VLC.
+- **Upgrading from an earlier version**: meetings scheduled with the earlier version are not carried over. Add them
+  again in the window. Their old Windows entries are left alone (SmartRecord only manages the entries it made
+  itself): if one fires, the log says the meeting is not in the list and nothing is recorded. To clear them, run
+  `SmartRecord unschedule` and then `SmartRecord sync`.
 - Make sure you are allowed to record. In many countries participants must be informed.
 
 ## Troubleshooting
@@ -163,6 +209,13 @@ The **Settings** button opens the file (installed program: `%LOCALAPPDATA%\Smart
   arrow and drag the SmartRecord icon next to the clock; Windows remembers it. Also check that `tray_icon` is
   `true` in `config.json`. If the icon is missing after Windows Explorer was restarted, it comes back within
   seconds.
+- **"Problem with the meeting list"** (the line above the list): the file cannot be reached (network down, share
+  not available), or it cannot be read (it was edited by hand and is no longer valid JSON: the message says so).
+  Nothing is changed while it cannot be read, and recordings still use this PC's copies. Fix the file or the
+  connection, then click **Refresh**.
+- **A dot stays orange**: the computer chosen for that meeting has not looked at the list yet. SmartRecord must be
+  open on it (it can be minimized). If the Status column names a problem (for example *Access is denied*), that is
+  what Windows answered on that computer when it tried to schedule the meeting.
 
 ## Building the installer
 
@@ -184,11 +237,12 @@ folder). The build takes about a minute.
 SmartRecord.bat      start (window) / command line, from the source code
 setup.bat            one-time setup of the source-code environment
 build.bat            builds the installer: dist\SmartRecord-Setup-<version>.exe
-config.json          settings          meetings.json   scheduled meetings
-                     (source-code version; the installed program keeps them in %LOCALAPPDATA%\SmartRecord)
+config.json          settings (the installed program keeps its files in %LOCALAPPDATA%\SmartRecord)
+local.json           this PC's own copy of the meetings it scheduled (not in git: it holds passcodes)
+meeting-list.json    the meeting list when no shared file is set (not in git); with a shared file, that file is the list
 logs\                one log per session
 smartrecord\         the program (Python): session.py (logic), recorder.py (ffmpeg),
-                     winaudio.py (Windows sound), scheduler.py (Task Scheduler), tray.py (icon next
+                     winaudio.py (Windows sound), scheduler.py (Task Scheduler, meeting list), tray.py (icon next
                      to the clock), gui.py, cli.py
 packaging\           PyInstaller recipe, Inno Setup script, icon generator, notices (used by build.bat)
 tests\               unit tests: .venv\Scripts\python -m unittest discover -s tests -t .

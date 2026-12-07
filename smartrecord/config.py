@@ -1,15 +1,31 @@
-"""Settings (config.json) and scheduled meetings (meetings.json), plus where the program keeps its files."""
+"""Settings (config.json), the meeting list, and this computer's own schedule.
+
+The meeting list is ONE file, chosen in the settings ("meeting_file"): every computer points at the same file, for
+example on a network share (empty = a file on this PC). It holds the computers that use it and the meetings. Each
+meeting is assigned to one computer. That computer schedules it in the Windows Task Scheduler and writes its own name
+in the meeting's "received_by": the window shows green once the computer a meeting is assigned to has it, and orange
+until then.
+
+Every computer looks at the file every minute and changes it only when it has something to report. A change is made
+on the latest content of the file, one computer at a time (a lock file next to the list), so changes are not lost.
+
+local.json is this computer's own copy of the meetings it scheduled: a recording starts from this copy, so it does not
+need the list to be reachable at meeting time.
+"""
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
 import os
+import platform
 import re
 import secrets
 import sys
+import time
 import unicodedata
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -17,7 +33,7 @@ log = logging.getLogger(__name__)
 FROZEN = bool(getattr(sys, "frozen", False))  # True inside the packaged SmartRecord.exe
 # Where the program lives: the project folder, or the folder SmartRecord.exe is installed in.
 PROGRAM_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent.parent
-# Where settings, meetings and logs live: next to the sources while developing, per user once installed
+# Where settings, the schedule and logs live: next to the sources while developing, per user once installed
 # (the install folder is read-only for normal users).
 DATA_DIR = (
     Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "SmartRecord"
@@ -25,12 +41,16 @@ DATA_DIR = (
     else PROGRAM_DIR
 )
 CONFIG_FILE = DATA_DIR / "config.json"
-MEETINGS_FILE = DATA_DIR / "meetings.json"
+LOCAL_FILE = DATA_DIR / "local.json"  # this computer's own copy of what it scheduled (see Local)
+DEFAULT_LIST_FILE = DATA_DIR / "meeting-list.json"  # the meeting list while "meeting_file" is empty
 LOG_DIR = DATA_DIR / "logs"
 STATUS_FILE = LOG_DIR / "status.json"
+LOCK_WAIT_SECONDS = 10  # how long a change waits for another computer to finish its own
+LOCK_STALE_SECONDS = 120  # a lock this old was left by a computer that stopped in the middle of a change
 
 # Every setting is documented in README.md.
 DEFAULT_CONFIG: dict = {
+    "meeting_file": "",  # the meeting list file, shared by the computers; "" = a list kept on this PC
     "recordings_dir": "",
     "display_name": "",
     "join_early_minutes": 2,
@@ -62,6 +82,7 @@ def load_config() -> dict:
             log.warning("Ignoring %s (using default settings): %s", CONFIG_FILE.name, exc)
             return cfg
     cfg.update(stored)
+    cfg.pop("meeting_folder", None)  # a setting of an earlier version: the list is now one file ("meeting_file")
     if set(DEFAULT_CONFIG) - set(stored):
         save_config(cfg)
     return cfg
@@ -98,6 +119,16 @@ def recordings_dir(cfg: dict) -> Path:
     return videos_dir() / "SmartRecord"
 
 
+def computer_name() -> str:
+    """How this computer is named in the meeting list: its Windows computer name."""
+    return (os.environ.get("COMPUTERNAME") or platform.node() or "this PC").strip()
+
+
+def same_computer(a: str, b: str) -> bool:
+    """Windows computer names are not case-sensitive."""
+    return a.strip().casefold() == b.strip().casefold()
+
+
 @dataclass
 class Meeting:
     id: str
@@ -107,22 +138,249 @@ class Meeting:
     repeat: str = "once"  # once | daily | weekdays | weekly | biweekly
     # This meeting's own "stop after N minutes without sound"; None = the setting in config.json.
     split_after_silence_minutes: float | None = None
+    computer: str = ""  # the computer that records it
+    received_by: str = ""  # the computer that scheduled it: it is green once this is the same as `computer`
+    problem: str = ""  # why `computer` could not schedule it (it stays orange)
 
 
-def load_meetings() -> list[Meeting]:
-    if not MEETINGS_FILE.exists():
-        return []
-    known = {field.name for field in fields(Meeting)}  # ignore fields a newer version may have added
-    data = json.loads(MEETINGS_FILE.read_text(encoding="utf-8"))
-    return [Meeting(**{key: value for key, value in item.items() if key in known}) for item in data]
+@dataclass
+class MeetingList:
+    """What the meeting list file holds."""
+
+    computers: list[str] = field(default_factory=list)  # the computers that use the list
+    meetings: list[Meeting] = field(default_factory=list)
+
+    def get(self, meeting_id: str) -> Meeting | None:
+        return next((m for m in self.meetings if m.id == meeting_id), None)
+
+    def computer_named(self, name: str) -> str | None:
+        """The way the list spells a computer's name (the case may differ), or None if it is not in the list."""
+        return next((c for c in self.computers if same_computer(c, name)), None)
+
+    def add_computer(self, name: str) -> None:
+        if self.computer_named(name) is None:
+            self.computers.append(name)
 
 
-def save_meetings(meetings: list[Meeting]) -> None:
-    _write_json(MEETINGS_FILE, [asdict(m) for m in meetings])
+@dataclass
+class Local:
+    """This computer's own copy of the meetings it scheduled, kept in local.json."""
+
+    copies: dict[str, Meeting] = field(default_factory=dict)  # by id
 
 
-def find_meeting(meeting_id: str) -> Meeting | None:
-    return next((m for m in load_meetings() if m.id == meeting_id), None)
+class ListError(OSError):
+    """The meeting list, or this computer's schedule, cannot be read or saved right now."""
+
+
+# -- the meeting list file -------------------------------------------------------------------------------------------
+
+def list_file(cfg: dict) -> Path:
+    """The meeting list file: the one in the "meeting_file" setting, or this computer's own file."""
+    setting = str(cfg.get("meeting_file") or "").strip().strip('"').strip()
+    if not setting:
+        return DEFAULT_LIST_FILE
+    path = Path(os.path.expandvars(setting)).expanduser()
+    return path if path.is_absolute() else DATA_DIR / path
+
+
+def is_shared(cfg: dict) -> bool:
+    """True when the list is in a file chosen in the settings, which the other computers can use."""
+    return bool(str(cfg.get("meeting_file") or "").strip())
+
+
+def _is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _meeting_from(data: dict) -> Meeting:
+    known = {f.name for f in fields(Meeting)}  # fields a newer version may have added are ignored
+    return Meeting(**{key: value for key, value in data.items() if key in known})
+
+
+def _content(listing: MeetingList) -> dict:
+    """What is written to the file: always in the same order, so that only real changes change the file."""
+    return {"computers": sorted(listing.computers, key=str.casefold),
+            "meetings": [asdict(m) for m in sorted(listing.meetings, key=lambda m: (m.start, m.id))]}
+
+
+def read_list(path: Path) -> MeetingList:
+    """Reads the meeting list file. Raises ListError when it cannot be reached or read: then nothing may be concluded
+    from it. A file that does not exist yet is an empty list, if its folder (or the folder above it, which is then
+    where the list's folder is created) can be reached."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if not _is_dir(path.parent) and not _is_dir(path.parent.parent):
+            raise ListError(f"the folder {path.parent} cannot be reached") from None
+        return MeetingList()
+    except OSError as exc:
+        raise ListError(f"could not read {path}: {exc.strerror or exc}") from exc
+    try:
+        data = json.loads(text)
+        return MeetingList([str(name) for name in data["computers"]],
+                           [_meeting_from(item) for item in data["meetings"]])
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ListError(f"{path} is damaged ({exc}); fix or delete it") from exc
+
+
+def _save_file(path: Path, data) -> None:
+    """Saves a file in one step (a temporary file renamed over the old one), so that nobody reads half of it."""
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        for attempt in range(10):
+            try:
+                os.replace(temp, path)
+                return
+            except PermissionError:  # another computer has the file open to read it, for a moment
+                if attempt == 9:
+                    raise
+                time.sleep(0.2)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            temp.unlink(missing_ok=True)
+        raise ListError(f"could not save {path}: {exc.strerror or exc}") from exc
+
+
+def _ensure_folder(path: Path) -> None:
+    """Creates the list's folder when the folder above it exists. A place that cannot be reached (a share that is down,
+    a mistyped drive) is not created."""
+    folder = path.parent
+    if _is_dir(folder):
+        return
+    if not _is_dir(folder.parent):
+        raise ListError(f"the folder {folder} cannot be reached")
+    try:
+        folder.mkdir()
+    except OSError as exc:
+        raise ListError(f"could not create {folder}: {exc.strerror or exc}") from exc
+
+
+@contextlib.contextmanager
+def _one_at_a_time(path: Path):
+    """Makes the computers take turns to change the list: whoever creates the lock file next to it goes first."""
+    lock = path.with_name(f"{path.name}.lock")
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except (FileExistsError, PermissionError):  # taken by another computer (Windows says "denied" while it deletes)
+            with contextlib.suppress(OSError):
+                if time.time() - lock.stat().st_mtime > LOCK_STALE_SECONDS:
+                    lock.unlink(missing_ok=True)  # left behind by a computer that stopped in the middle of a change
+                    continue
+            if time.monotonic() > deadline:
+                raise ListError(f"could not change {path.name}: another computer is changing it, or its folder is "
+                                "read-only. Try again in a moment") from None
+            time.sleep(0.2)
+        except OSError as exc:
+            raise ListError(f"could not lock {path}: {exc.strerror or exc}") from exc
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock.unlink(missing_ok=True)
+
+
+def update_list(path: Path, change) -> MeetingList:
+    """Applies change(list) to the latest content of the file and saves the result when it is different. Computers take
+    turns, so a change made at the same moment by another computer is not lost. Whatever change() raises leaves the
+    file as it was. Returns the list as it is now."""
+    _ensure_folder(path)
+    with _one_at_a_time(path):
+        listing = read_list(path)
+        before = _content(listing)
+        change(listing)
+        after = _content(listing)
+        if after != before:
+            _save_file(path, after)
+        return listing
+
+
+def start_list_from(old_cfg: dict, new_cfg: dict) -> int:
+    """After the file was changed in the settings: a file that does not exist yet starts as a copy of the current
+    list, so the meetings follow; one that exists is used as it is. Returns the number of meetings copied. Raises
+    ListError, having written nothing, when the new file cannot be reached."""
+    new_path, old_path = list_file(new_cfg), list_file(old_cfg)
+    if new_path == old_path:
+        return 0
+    read_list(new_path)  # raises when it cannot be reached or read
+    if new_path.exists():
+        return 0
+    try:
+        old = read_list(old_path)
+    except ListError:
+        return 0  # the old list cannot be read now: the new file starts empty
+    if not old.meetings:
+        return 0
+
+    def copy_all(listing: MeetingList) -> None:
+        listing.computers = list(old.computers)
+        listing.meetings = copy.deepcopy(old.meetings)
+
+    update_list(new_path, copy_all)
+    return len(old.meetings)
+
+
+# -- this computer's own copy ----------------------------------------------------------------------------------------
+
+def load_local() -> Local:
+    try:
+        text = LOCAL_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return Local()
+    except OSError as exc:
+        raise ListError(f"could not read {LOCAL_FILE}: {exc.strerror or exc}") from exc
+    try:
+        data = json.loads(text)
+        return Local({str(meeting_id): _meeting_from(item) for meeting_id, item in data["copies"].items()})
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ListError(f"{LOCAL_FILE} is damaged ({exc}); repair or delete it") from exc
+
+
+def save_local(local: Local) -> None:
+    _save_file(LOCAL_FILE, {"copies": {meeting_id: asdict(m) for meeting_id, m in sorted(local.copies.items())}})
+
+
+def remember(meeting: Meeting) -> None:
+    """Notes that this computer scheduled `meeting` (keeping a copy for the recordings)."""
+    local = load_local()
+    local.copies[meeting.id] = meeting
+    save_local(local)
+
+
+def forget(meeting_id: str) -> None:
+    """Notes that this computer no longer schedules the meeting."""
+    local = load_local()
+    local.copies.pop(meeting_id, None)
+    save_local(local)
+
+
+def find_for_join(meeting_id: str, cfg: dict) -> tuple[Meeting | None, str]:
+    """The meeting a scheduled entry records, and a note saying why it came from this computer's copy (or why it is
+    None). The list decides when it can be read: a meeting taken off it, or given to another computer, is not recorded
+    here. Without the list (the file unreachable) this computer's copy is used, so a recording does not depend on the
+    shared file being reachable at that time."""
+    try:
+        saved = load_local().copies.get(meeting_id)
+    except ListError as exc:
+        return None, str(exc)
+    try:
+        listing = read_list(list_file(cfg))
+    except ListError as exc:
+        return saved, f"the meeting list cannot be read ({exc})"
+    meeting = listing.get(meeting_id)
+    if meeting is None:
+        return None, "it was removed from the meeting list"
+    if not same_computer(meeting.computer, computer_name()):
+        return None, f"it is assigned to {meeting.computer or 'no computer'} now"
+    return meeting, ""
 
 
 def for_meeting(cfg: dict, meeting: Meeting) -> dict:
