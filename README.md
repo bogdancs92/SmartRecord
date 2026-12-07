@@ -13,10 +13,11 @@ automatically) and the Windows sound system.
    As soon as someone talks, it starts recording.
 4. It records the **whole screen** and the **computer's sound** into an MP4 file in
    `Videos\SmartRecord`, named like `2026-12-08 14-00 Weekly sync.mp4`.
-5. After **5 minutes of silence** (a break), it closes the file and cuts the silent end.
-   When people talk again, a new file is started (`... (part 2).mp4`).
-6. The session ends when the **Zoom meeting window closes** (meeting over), after **30 minutes of
-   silence**, or after **8 hours**. SmartRecord then leaves the meeting by closing Zoom.
+5. After **5 minutes of silence** (a break), it saves the file, cuts the silent end, and **stops**. It does
+   not wait for sound again, and Zoom stays open. (The silence time is set per meeting with *Stop after*.)
+6. Otherwise the session ends when the **Zoom meeting window closes** (meeting over), after **30 minutes of
+   silence** (only if nothing was recorded yet), or after **8 hours**. SmartRecord then leaves the meeting by
+   closing Zoom.
 
 While a session runs, an **icon sits next to the clock** (bottom right of the screen): a red dot when
 SmartRecord is recording, an amber ring while it waits for sound. Rest the mouse on it to read what it is
@@ -69,11 +70,11 @@ Open **SmartRecord** from the Start menu (from the source code: double-click **`
 - Paste the meeting **link**, give it a **title** (used for the file name), set the **date/time**
   and **repeat** (once, every day, Mon-Fri, every week, every 2 weeks), then click **Schedule**.
   You can close the window; the recording still happens.
-- **Stop after N min without sound**: how long a silence ends the recording. It starts at the general
-  value (5, the `split_after_silence_minutes` setting) and applies to the recording or meeting you start
-  or schedule with the form; the list shows it per meeting. The file is saved, cut 15 seconds after the
-  last sound, and if sound comes back a new part starts. Use a short value (1-2) for a video, and 5 or more
-  for meetings with pauses. From 0.5 to 180 minutes.
+- **Stop after N min without sound**: after this much silence the recording is saved (cut 15 seconds after
+  the last sound) and SmartRecord stops listening: nothing more is recorded, and Zoom stays open. It starts at
+  the general value (5, the `split_after_silence_minutes` setting) and applies to the recording or meeting you
+  start or schedule with the form; the list shows it per meeting. Use a short value (1-2) for a video, and a
+  value longer than the longest pause for a meeting. From 0.5 to 180 minutes.
 - **Join & record now**: joins the pasted link immediately.
 - **Record selected now**: runs a scheduled meeting immediately.
 - **Stop recording**: saves the file and stops. You stay in the meeting.
@@ -117,7 +118,7 @@ The **Settings** button opens the file (installed program: `%LOCALAPPDATA%\Smart
 | `join_early_minutes` | `2` | How early to join (click *Repair schedule* after changing) |
 | `sound_threshold` | `0.01` | Level (0-1) that counts as talking; check with `SmartRecord meter` |
 | `wait_for_sound_minutes` | `30` | Give up if nobody talks this long after joining |
-| `split_after_silence_minutes` | `5` | Stop and save the recording after this many minutes without sound. The window's **Stop after** field and `--silence` change it for one recording or meeting |
+| `split_after_silence_minutes` | `5` | Save the recording and end the session after this many minutes without sound. The window's **Stop after** field and `--silence` change it for one recording or meeting |
 | `leave_after_silence_minutes` | `30` | End the session after this much silence (never less than the value above) |
 | `keep_after_last_sound_seconds` | `15` | Seconds kept after the last sound when a file is cut |
 | `max_hours` | `8` | Safety limit for one session |
@@ -140,7 +141,7 @@ The **Settings** button opens the file (installed program: `%LOCALAPPDATA%\Smart
 - **Multiple screens**: all screens are recorded side by side.
 - **Size and load**: about 47% of one CPU core for the video (measured on this PC). Files are
   small for static screens and larger with lots of movement, very roughly 100-400 MB per hour.
-- Files shorter than 3 seconds of sound (a notification chime, say) are deleted automatically.
+- Files shorter than 3 seconds of sound (a notification chime, say) are deleted automatically, and they do not end the session.
 - **One meeting at a time**: when a scheduled meeting starts while another session is still
   running, the running one saves its file and stops. If another Zoom meeting is open, it is closed
   so the scheduled one can be joined.

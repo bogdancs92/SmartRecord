@@ -238,7 +238,7 @@ class App(tk.Tk):
             "SmartRecord",
             f"'{meeting.title}' is scheduled for {start:%A %d %B %Y at %H:%M}.\n\n"
             f"SmartRecord will join {self.cfg['join_early_minutes']:g} minutes early and record while "
-            f"people talk. The recording is saved after {silence:g} minutes without sound. "
+            f"people talk. The recording is saved and stopped after {silence:g} minutes without sound. "
             "This window does not need to stay open.",
             parent=self,
         )

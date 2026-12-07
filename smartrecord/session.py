@@ -1,9 +1,10 @@
-"""One recording session: join the meeting, record while people talk, leave when it is over.
+"""One recording session: join the meeting, record while people talk, stop when it is over.
 
 Timeline:
   join -> wait until someone talks -> record -> silence for `split_after_silence_minutes`:
-  close the file (cut after the last words) -> talking again: new file ("part 2") -> ...
-  The session ends when the meeting window closes (Zoom), after `leave_after_silence_minutes`
+  save the file (cut after the last words) and end the session: nothing more is recorded or listened to.
+  A file too short to keep (a chime, say) does not count: the session keeps waiting for real sound.
+  The session also ends when the meeting window closes (Zoom), after `leave_after_silence_minutes`
   of silence, after `max_hours`, or when asked to stop (GUI button / `smartrecord stop`).
 """
 from __future__ import annotations
@@ -126,14 +127,13 @@ class Session:
         meter = SessionMeter()
         started = time.monotonic()
         recording: Recording | None = None
-        part = 0
         last_sound: float | None = None  # monotonic
         last_sound_epoch: float | None = None
         loud = collections.deque()
         apps_heard_from = False
         window_seen, window_missing_since, next_window_check = False, None, 0.0
         video_warned, part_sound = False, 0.0  # part_sound: seconds with sound in the current file
-        reason, meeting_ended = None, False
+        reason, meeting_ended, silence_ended = None, False, False
         self._status("waiting")
 
         try:
@@ -178,24 +178,24 @@ class Session:
 
                 # --- record while people talk ------------------------------------
                 if recording is None and talking:
-                    part += 1
                     name = config.safe_filename(f"{datetime.now():%Y-%m-%d %H-%M} {self.title}")
-                    if part > 1:
-                        name += f" (part {part})"
                     device_id = meter.device_id(device_index)
                     recording = Recording(ffmpeg, _unique(out_dir / f"{name}.mp4"), cfg, device_id)
                     recording.start()
                     video_warned, part_sound = False, len(loud) * POLL_SECONDS
                     log.info("Sound detected: recording to %s (sound from %s)",
                              recording.output.name, device_name(device_id))
-                    self._status("recording", file=str(recording.output), part=part)
+                    self._status("recording", file=str(recording.output))
                 elif recording is not None and now - last_sound > split_after:
-                    log.info("Silence for %s: closing this recording",
-                             _minutes(cfg["split_after_silence_minutes"]))
-                    if not self._finish(recording, last_sound_epoch, tail, part_sound):
-                        part -= 1  # discarded: reuse its part number
+                    # The set silence has passed: save this recording and end the session, without waiting for sound.
+                    limit = _minutes(cfg["split_after_silence_minutes"])
+                    log.info("Silence for %s: stopping the recording", limit)
+                    kept = self._finish(recording, last_sound_epoch, tail, part_sound)
                     recording = None
-                    self._status("in meeting, waiting for sound", part=part)
+                    if kept:
+                        reason, silence_ended = f"{limit} without sound: recording saved", True
+                        break
+                    self._status("in meeting, waiting for sound")  # too short to keep (a chime): keep listening
                 if recording is not None and not video_warned and not recording.video_running():
                     log.warning("Screen capture stopped (screen locked?); the sound is still being recorded")
                     video_warned = True
@@ -206,9 +206,11 @@ class Session:
                 self._finish(recording, last_sound_epoch, tail, part_sound)
 
         log.info("Session over: %s", reason)
-        # Leave only when we decided it's over; a manual stop leaves you in the meeting.
+        # Leave only when we decided it's over. After a manual stop, or after the silence limit (a pause can be
+        # in the middle of the meeting), you stay in the meeting.
         manual_stop = reason in ("stop requested", "interrupted")
-        if target and target.close_apps and cfg["leave_meeting_when_done"] and not (manual_stop or meeting_ended):
+        if target and target.close_apps and cfg["leave_meeting_when_done"] and not (
+                manual_stop or meeting_ended or silence_ended):
             log.info("Leaving the meeting (closing %s)", ", ".join(target.close_apps))
             winutil.close_apps(target.close_apps)
         if not self.saved:

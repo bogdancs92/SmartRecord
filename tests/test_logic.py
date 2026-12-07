@@ -301,6 +301,109 @@ class SilenceIntervalTests(unittest.TestCase):
             cli.build_parser().parse_args(["add", "x", "--at", "14:00", "--silence", "0"])
 
 
+class SilenceEndsSessionTests(unittest.TestCase):
+    """"Stop after N minutes without sound": the file is saved and the session ends, without waiting for sound."""
+
+    @staticmethod
+    def run_session(segments, minutes=1.0, target=None):
+        """Runs a whole session on a fake clock. `segments` lists (seconds, sound level) in order, then silence."""
+        from types import SimpleNamespace
+
+        from smartrecord import session as session_module
+
+        clock = SimpleNamespace(now=0.0)  # seconds since the session started
+
+        def level_at(t):
+            start = 0.0
+            for seconds, level in segments:
+                if t < start + seconds:
+                    return level
+                start += seconds
+            return 0.0
+
+        class FakeMeter:
+            def level(self, apps):  # (peak, device index, whether the app was found)
+                return level_at(clock.now), 0, True
+
+            def device_id(self, index):
+                return None
+
+        recordings = []
+
+        class FakeRecording:
+            def __init__(self, ffmpeg, output, cfg, device_id=None):
+                self.output, self.stopped_at = output, None
+                recordings.append(self)
+
+            def start(self):
+                pass
+
+            def video_running(self):
+                return True
+
+            def stop(self, keep_until=None):
+                self.stopped_at = clock.now
+                return self.output  # never written to disk: the session only counts the files it keeps
+
+        def sleep(seconds):
+            clock.now += seconds
+
+        fake_time = SimpleNamespace(monotonic=lambda: clock.now, time=lambda: 1e6 + clock.now, sleep=sleep)
+        cfg = {**CFG, "split_after_silence_minutes": minutes, "max_hours": 1, "leave_meeting_when_done": True}
+        close_apps = mock.Mock()
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(session_module, "time", fake_time), \
+                mock.patch.object(session_module, "SessionMeter", FakeMeter), \
+                mock.patch.object(session_module, "Recording", FakeRecording), \
+                mock.patch.object(session_module, "find_ffmpeg", return_value="ffmpeg"), \
+                mock.patch.object(config, "recordings_dir", return_value=Path(folder)), \
+                mock.patch.object(session_module.Session, "_status"), \
+                mock.patch.object(session_module.links, "resolve", return_value=target), \
+                mock.patch.object(session_module.winutil, "open_uri"), \
+                mock.patch.object(session_module.winutil, "window_exists", return_value=False), \
+                mock.patch.object(session_module.winutil, "close_apps", close_apps):
+            session = session_module.Session(cfg, "Sync", "https://zoom.us/j/123456789" if target else None)
+            lock = mock.Mock()
+            lock.stop_requested.return_value = False
+            code = session._run(lock)
+        return SimpleNamespace(code=code, recordings=recordings, saved=session.saved, ended_at=clock.now,
+                               close_apps=close_apps)
+
+    @staticmethod
+    def zoom():
+        from types import SimpleNamespace
+
+        return SimpleNamespace(note="", platform="zoom", uri="zoommtg://zoom.us/join?confno=123456789",
+                               apps={"zoom.exe"}, close_apps=["zoom.exe"], meeting_window_class="ZPContentViewWndClass")
+
+    def test_the_session_ends_when_the_silence_limit_passes(self):
+        # 10 s of talk, one minute of silence, then talk again: that talk is not recorded
+        result = self.run_session([(10, 0.5), (70, 0.0), (10, 0.5)])
+        self.assertEqual(result.code, 0)
+        self.assertEqual(len(result.recordings), 1)  # no "part 2"
+        self.assertEqual(result.saved, [result.recordings[0].output])
+        self.assertAlmostEqual(result.recordings[0].stopped_at, 70, delta=1)
+        self.assertAlmostEqual(result.ended_at, 70, delta=1)  # it did not wait for the talk after the silence
+
+    def test_a_file_too_short_to_keep_does_not_end_the_session(self):
+        # a 1 s chime, a minute of silence (its file is deleted), the real talk, then the silence limit
+        result = self.run_session([(1, 0.5), (61, 0.0), (10, 0.5), (61, 0.0)])
+        self.assertEqual(result.code, 0)
+        self.assertEqual(len(result.recordings), 2)
+        self.assertEqual(result.saved, [result.recordings[1].output])  # only the real talk is kept
+        self.assertAlmostEqual(result.ended_at, 132, delta=3)
+
+    def test_the_meeting_is_not_left_when_the_silence_limit_ends_the_session(self):
+        result = self.run_session([(10, 0.5), (70, 0.0)], target=self.zoom())
+        self.assertEqual(result.code, 0)
+        result.close_apps.assert_not_called()  # a pause can be in the middle of the meeting: you stay in it
+
+    def test_without_a_saved_file_the_long_silence_still_leaves_the_meeting(self):
+        result = self.run_session([(1, 0.5)], target=self.zoom())  # only a chime: nothing is kept
+        self.assertEqual(result.code, 1)
+        result.close_apps.assert_called_once_with(["zoom.exe"])
+
+
 class FakeIcon:
     """Records what a session does to its notification-area icon."""
 
