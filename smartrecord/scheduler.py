@@ -1,10 +1,12 @@
 """Scheduling through the Windows Task Scheduler.
 
-Each meeting becomes a task "\\SmartRecord\\<id>" that runs `pythonw -m smartrecord join <id>` a few
-minutes before the meeting, even if SmartRecord is closed, and wakes the PC from sleep if needed.
+Each meeting becomes a task "\\SmartRecord\\<id>" that runs `SmartRecord.exe join <id>` (from the sources:
+`pythonw -m smartrecord join <id>`) a few minutes before the meeting, even if SmartRecord is closed, and
+wakes the PC from sleep if needed.
 """
 from __future__ import annotations
 
+import csv
 import math
 import os
 import re
@@ -13,12 +15,13 @@ import sys
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
 from . import config
 from .config import Meeting
 
 TASK_FOLDER = "SmartRecord"
+GUI_EXE = "SmartRecord.exe"  # the windowed program: no console window when Task Scheduler starts it
 REPEATS = {
     "once": "Once",
     "daily": "Every day",
@@ -37,11 +40,32 @@ def task_name(meeting_id: str) -> str:
     return f"\\{TASK_FOLDER}\\{meeting_id}"
 
 
-def python_for_tasks() -> str:
-    """pythonw.exe of the current environment (runs without a console window)."""
+def program_command() -> tuple[str, list[str]]:
+    """What starts SmartRecord without a console window: the installed exe, or pythonw running the sources."""
+    if config.FROZEN:
+        # Not sys.executable: that is SmartRecord-cli.exe (which has a console) when started from a terminal.
+        exe = config.PROGRAM_DIR / GUI_EXE
+        return str(exe if exe.exists() else sys.executable), []
     exe = Path(sys.executable)
     pythonw = exe.with_name("pythonw.exe")
-    return str(pythonw if pythonw.exists() else exe)
+    return str(pythonw if pythonw.exists() else exe), ["-m", "smartrecord"]
+
+
+def command_line(*args: str) -> list[str]:
+    """The full command that runs `smartrecord <args>` in the background."""
+    exe, lead = program_command()
+    return [exe, *lead, *args]
+
+
+def launch(*args: str) -> subprocess.Popen:
+    """Runs `smartrecord <args>` in the background (no arguments: the window). It keeps going when the program
+    that started it ends, also when that is a recording session started by Task Scheduler."""
+    return subprocess.Popen(
+        command_line(*args),
+        cwd=config.PROGRAM_DIR,
+        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+        close_fds=True,
+    )
 
 
 def parse_when(text: str, now: datetime | None = None) -> datetime:
@@ -102,6 +126,8 @@ def build_task_xml(meeting: Meeting, early_minutes: float, enabled: bool = True)
     if meeting.repeat not in REPEATS:
         raise ValueError(f"repeat must be one of: {', '.join(REPEATS)}")
     user = "\\".join(filter(None, [os.environ.get("USERDOMAIN"), os.environ.get("USERNAME")]))
+    program, lead = program_command()
+    arguments = subprocess.list2cmdline([*lead, "join", meeting.id])
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -137,9 +163,9 @@ def build_task_xml(meeting: Meeting, early_minutes: float, enabled: bool = True)
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{escape(python_for_tasks())}</Command>
-      <Arguments>-m smartrecord join {escape(meeting.id)}</Arguments>
-      <WorkingDirectory>{escape(str(config.APP_DIR))}</WorkingDirectory>
+      <Command>{escape(program)}</Command>
+      <Arguments>{escape(arguments)}</Arguments>
+      <WorkingDirectory>{escape(str(config.PROGRAM_DIR))}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
@@ -174,7 +200,65 @@ def is_installed(meeting_id: str) -> bool:
     return _schtasks("/Query", "/TN", task_name(meeting_id)).returncode == 0
 
 
-def add_meeting(link: str, title: str, start: datetime, repeat: str, cfg: dict) -> Meeting:
+def installed_ids() -> list[str]:
+    """Ids of every SmartRecord task registered right now (also those whose meeting was deleted)."""
+    result = _schtasks("/Query", "/FO", "CSV", "/NH")
+    prefix = task_name("")
+    names = (row[0] for row in csv.reader(result.stdout.splitlines()) if row)
+    return sorted({name[len(prefix):] for name in names if name.startswith(prefix)})
+
+
+def _as_printed_by_schtasks(text: str) -> str:
+    """schtasks prints in the OEM code page: characters it cannot represent come out as '?'."""
+    return text.encode("oem", errors="replace").decode("oem", errors="replace")
+
+
+def starts_this_program(meeting_id: str) -> bool:
+    """True if the task exists and starts this copy of SmartRecord (not another install, not the sources)."""
+    result = _schtasks("/Query", "/TN", task_name(meeting_id), "/XML")
+    if result.returncode != 0:
+        return False
+    registered = re.search(r"<Command>(.*?)</Command>", result.stdout, re.S)
+    expected = _as_printed_by_schtasks(program_command()[0])
+    return bool(registered) and unescape(registered.group(1)).strip().casefold() == expected.casefold()
+
+
+def uninstall_all() -> list[str]:
+    """Removes the tasks that start this copy of SmartRecord (the uninstaller does this): the meetings stay
+    listed and `sync` registers them again. Tasks of another copy, e.g. run from the sources, are left alone."""
+    removed = [meeting_id for meeting_id in installed_ids() if starts_this_program(meeting_id)]
+    for meeting_id in removed:
+        uninstall(meeting_id)
+    if not installed_ids():
+        _schtasks("/Delete", "/TN", f"\\{TASK_FOLDER}", "/F")  # the folder itself, now empty
+    return removed
+
+
+def needs_install(meeting: Meeting) -> bool:
+    """True if the meeting's task is missing or starts another copy of SmartRecord (moved or reinstalled)."""
+    return not starts_this_program(meeting.id)
+
+
+def repair(cfg: dict) -> tuple[list[str], list[str]]:
+    """Re-registers the upcoming meetings whose task is missing or outdated: (titles repaired, problems).
+
+    Happens after a reinstall, when the program folder was moved, or when a cleanup tool removed the tasks.
+    """
+    fixed: list[str] = []
+    problems: list[str] = []
+    for meeting in config.load_meetings():
+        if next_start(meeting) is None or not needs_install(meeting):
+            continue
+        try:
+            install(meeting, cfg)
+            fixed.append(meeting.title)
+        except SchedulerError as exc:
+            problems.append(f"{meeting.title}: {exc}")
+    return fixed, problems
+
+
+def add_meeting(link: str, title: str, start: datetime, repeat: str, cfg: dict,
+                split_after_silence_minutes: float | None = None) -> Meeting:
     if repeat not in REPEATS:
         raise ValueError(f"repeat must be one of: {', '.join(REPEATS)}")
     if not link.strip():
@@ -182,7 +266,8 @@ def add_meeting(link: str, title: str, start: datetime, repeat: str, cfg: dict) 
     if repeat == "once" and start <= datetime.now():
         raise ValueError(f"{start:%Y-%m-%d %H:%M} is in the past.")
     title = title.strip() or "Meeting"
-    meeting = Meeting(config.new_meeting_id(title), title, link.strip(), start.isoformat(timespec="minutes"), repeat)
+    meeting = Meeting(config.new_meeting_id(title), title, link.strip(), start.isoformat(timespec="minutes"), repeat,
+                      split_after_silence_minutes)
     install(meeting, cfg)
     meetings = config.load_meetings()
     meetings.append(meeting)

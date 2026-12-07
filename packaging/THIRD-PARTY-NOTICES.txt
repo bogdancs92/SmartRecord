@@ -1,0 +1,25 @@
+SmartRecord - third-party software
+==================================
+
+SmartRecord ships with the programs and libraries below. Each keeps its own license.
+
+FFmpeg   (_internal\ffmpeg\ffmpeg-win-x86_64-*.exe)
+    Records the screen and encodes the video and the sound. SmartRecord runs it as a separate
+    program; it is not linked into SmartRecord.
+    This is the "essentials" build from https://www.gyan.dev/ffmpeg/builds/ (configured with
+    --enable-gpl --enable-version3, so it includes x264 and is licensed under the GNU General
+    Public License, version 3: https://www.gnu.org/licenses/gpl-3.0.html).
+    FFmpeg source code: https://ffmpeg.org/download.html#get-sources
+    Source and build information for this build: https://www.gyan.dev/ffmpeg/builds/
+    (also https://github.com/GyanD/codexffmpeg).
+    You may replace this ffmpeg with your own: set "ffmpeg_path" in config.json.
+
+Python 3.14                         Python Software Foundation License   https://docs.python.org/3/license.html
+Tcl/Tk 8.6 (the window)             Tcl/Tk license (BSD style)           https://www.tcl-lang.org/software/tcltk/license.html
+comtypes                            MIT license                          https://github.com/enthought/comtypes
+pycaw                               MIT license                          https://github.com/AndreMiras/pycaw
+psutil                              BSD 3-Clause license                 https://github.com/giampaolo/psutil
+OpenSSL 3, libffi, zlib, bzip2, xz  their own permissive licenses (bundled with Python)
+Microsoft Visual C++ runtime        Microsoft redistributable terms
+PyInstaller (packaging, bootloader) GPL 2 with an exception that allows distributing programs
+                                    built with it under any license    https://pyinstaller.org/

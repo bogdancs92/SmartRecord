@@ -1,10 +1,13 @@
 """Unit tests for the pure logic (links, dates, Task Scheduler XML). Run: python -m unittest -v"""
+import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from pathlib import Path
 from unittest import mock
 
-from smartrecord import config, links, scheduler
+from smartrecord import config, links, scheduler, tray
 from smartrecord.config import Meeting
 
 CFG = dict(config.DEFAULT_CONFIG)
@@ -120,6 +123,322 @@ class ScheduleTests(unittest.TestCase):
         self.assertIsNotNone(self.task("2026-12-08T14:00", "once").find(".//t:TimeTrigger", NS))
         self.assertEqual(self.task("2026-12-08T14:00", "daily").find(".//t:DaysInterval", NS).text, "1")
         self.assertEqual(self.task("2026-12-08T14:00", "biweekly").find(".//t:WeeksInterval", NS).text, "2")
+
+
+class PackagedProgramTests(unittest.TestCase):
+    """The installed exe starts itself (not python) and notices when its Task Scheduler entries are stale."""
+
+    @staticmethod
+    def meeting():
+        return Meeting("weekly-sync-abc123", "Weekly sync", "https://zoom.us/j/123456789", "2026-12-07T10:00", "weekly")
+
+    @staticmethod
+    def schtasks(returncode=0, stdout=""):
+        return mock.patch.object(scheduler, "_schtasks",
+                                 return_value=mock.Mock(returncode=returncode, stdout=stdout, stderr=""))
+
+    def test_tasks_start_the_windowed_exe_even_when_run_from_the_console_exe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gui, cli = Path(folder, "SmartRecord.exe"), Path(folder, "SmartRecord-cli.exe")
+            gui.touch()
+            cli.touch()
+            with mock.patch.object(config, "FROZEN", True), mock.patch.object(config, "PROGRAM_DIR", Path(folder)), \
+                    mock.patch.object(sys, "executable", str(cli)):
+                self.assertEqual(scheduler.program_command(), (str(gui), []))
+                self.assertEqual(scheduler.command_line("join", "x"), [str(gui), "join", "x"])
+                root = ET.fromstring(scheduler.build_task_xml(self.meeting(), 2).split("?>", 1)[1])
+        self.assertEqual(root.find(".//t:Command", NS).text, str(gui))
+        self.assertEqual(root.find(".//t:Arguments", NS).text, "join weekly-sync-abc123")
+        self.assertEqual(root.find(".//t:WorkingDirectory", NS).text, folder)
+
+    def test_from_the_sources_tasks_run_python_with_the_module(self):
+        with mock.patch.object(config, "FROZEN", False):
+            command = scheduler.command_line("join", "x")
+        self.assertEqual(command[1:], ["-m", "smartrecord", "join", "x"])
+
+    def test_installed_ids_lists_only_smartrecord_tasks(self):
+        listing = ('"\\SmartRecord\\weekly-sync-abc123","2026-12-08 09:58:00","Ready"\n'
+                   '"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag","N/A","Ready"\n'
+                   '"\\SmartRecord\\daily-1f2e3d","N/A","Ready"\n')
+        with self.schtasks(stdout=listing):
+            self.assertEqual(scheduler.installed_ids(), ["daily-1f2e3d", "weekly-sync-abc123"])
+
+    def test_needs_install_when_task_is_missing_or_starts_another_program(self):
+        def registered(command):
+            return f"<Task><Actions><Exec><Command>{command}</Command></Exec></Actions></Task>"
+
+        program = r"C:\Apps\A&B\SmartRecord.exe"  # & must survive the XML escaping
+        with mock.patch.object(scheduler, "program_command", return_value=(program, [])):
+            with self.schtasks(returncode=1):
+                self.assertTrue(scheduler.needs_install(self.meeting()))
+            with self.schtasks(stdout=registered(r"C:\Apps\A&amp;B\SmartRecord.exe")):
+                self.assertFalse(scheduler.needs_install(self.meeting()))
+            with self.schtasks(stdout=registered(r"c:\apps\a&amp;b\smartrecord.EXE")):  # Windows paths ignore case
+                self.assertFalse(scheduler.needs_install(self.meeting()))
+            with self.schtasks(stdout=registered(r"C:\Old place\SmartRecord.exe")):
+                self.assertTrue(scheduler.needs_install(self.meeting()))
+
+    def test_uninstall_leaves_the_tasks_of_another_copy_alone(self):
+        class FakeTaskScheduler:
+            """Just enough of schtasks: `tasks` maps a task name to the program it starts."""
+
+            def __init__(self, tasks):
+                self.tasks, self.deleted = dict(tasks), []
+
+            def __call__(self, *args):
+                name = args[args.index("/TN") + 1] if "/TN" in args else None
+                if args[0] == "/Query" and "/XML" in args:
+                    if name not in self.tasks:
+                        return mock.Mock(returncode=1, stdout="", stderr="")
+                    xml = f"<Task><Exec><Command>{self.tasks[name]}</Command></Exec></Task>"
+                    return mock.Mock(returncode=0, stdout=xml)
+                if args[0] == "/Query":  # the CSV list of every task
+                    return mock.Mock(returncode=0, stdout="".join(f'"{n}","N/A","Ready"\n' for n in self.tasks))
+                self.deleted.append(name)  # /Delete
+                self.tasks.pop(name, None)
+                return mock.Mock(returncode=0, stdout="")
+
+        mine, sources = r"C:\Apps\SmartRecord\SmartRecord.exe", r"C:\Project\.venv\Scripts\pythonw.exe"
+        fake = FakeTaskScheduler({"\\SmartRecord\\installed-1": mine, "\\SmartRecord\\from-sources-1": sources})
+        with mock.patch.object(scheduler, "_schtasks", fake), \
+                mock.patch.object(scheduler, "program_command", return_value=(mine, [])):
+            self.assertEqual(scheduler.uninstall_all(), ["installed-1"])
+        self.assertEqual(list(fake.tasks), ["\\SmartRecord\\from-sources-1"])  # the sources' meeting survives
+        self.assertNotIn("\\SmartRecord", fake.deleted)  # and so does the folder that holds it
+
+        fake = FakeTaskScheduler({"\\SmartRecord\\installed-1": mine})  # nothing else left: the folder goes too
+        with mock.patch.object(scheduler, "_schtasks", fake), \
+                mock.patch.object(scheduler, "program_command", return_value=(mine, [])):
+            scheduler.uninstall_all()
+        self.assertEqual(fake.deleted, ["\\SmartRecord\\installed-1", "\\SmartRecord"])
+
+    def test_repair_only_touches_upcoming_meetings_that_need_it(self):
+        upcoming = self.meeting()
+        over = Meeting("old-1", "Old one-off", "https://zoom.us/j/1", "2020-01-01T10:00", "once")
+        with mock.patch.object(config, "load_meetings", return_value=[upcoming, over]), \
+                mock.patch.object(scheduler, "needs_install", return_value=True), \
+                mock.patch.object(scheduler, "install") as install:
+            fixed, problems = scheduler.repair(CFG)
+        self.assertEqual((fixed, problems), (["Weekly sync"], []))
+        install.assert_called_once_with(upcoming, CFG)
+
+
+class SilenceIntervalTests(unittest.TestCase):
+    """"Stop after N minutes without sound": typed in the window, kept per meeting, used when it runs."""
+
+    @staticmethod
+    def meeting(minutes=None):
+        return Meeting("sync-abc123", "Sync", "https://zoom.us/j/123456789", "2026-12-08T10:00", "once", minutes)
+
+    def test_minutes_typed_by_a_person(self):
+        self.assertEqual(config.parse_minutes("5"), 5.0)
+        self.assertEqual(config.parse_minutes(" 0,5 "), 0.5)  # decimal comma (French keyboards)
+        for wrong in ("", "abc", "0.4", "-3", "181", "nan", "inf"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                config.parse_minutes(wrong)
+
+    def test_a_meeting_replaces_the_general_value_only_when_it_has_its_own(self):
+        self.assertIs(config.for_meeting(CFG, self.meeting()), CFG)
+        own = config.for_meeting(CFG, self.meeting(1.0))
+        self.assertEqual(own["split_after_silence_minutes"], 1.0)
+        self.assertEqual(CFG["split_after_silence_minutes"], 5)  # the general settings are not modified
+
+    def test_meetings_file_keeps_the_value_and_reads_older_or_newer_files(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(config, "MEETINGS_FILE", Path(folder, "meetings.json")):
+            config.MEETINGS_FILE.write_text(
+                '[{"id": "old", "title": "T", "link": "l", "start": "2026-12-08T10:00"},'  # saved before this setting
+                ' {"id": "new", "title": "T", "link": "l", "start": "2026-12-08T10:00", "repeat": "daily",'
+                '  "split_after_silence_minutes": 2.5, "something_from_the_future": true}]', encoding="utf-8")
+            old, new = config.load_meetings()
+            self.assertEqual((old.split_after_silence_minutes, old.repeat), (None, "once"))
+            self.assertEqual((new.split_after_silence_minutes, new.repeat), (2.5, "daily"))
+            config.save_meetings([old, new])
+            self.assertEqual([m.split_after_silence_minutes for m in config.load_meetings()], [None, 2.5])
+
+    def test_add_meeting_stores_the_value(self):
+        with mock.patch.object(scheduler, "install"), \
+                mock.patch.object(config, "load_meetings", side_effect=lambda: []), \
+                mock.patch.object(config, "save_meetings") as save:
+            meeting = scheduler.add_meeting("https://zoom.us/j/123456789", "Talk", datetime(2099, 1, 1, 10, 0),
+                                            "once", CFG, 2.0)
+            default = scheduler.add_meeting("https://zoom.us/j/123456789", "Talk", datetime(2099, 1, 1, 10, 0),
+                                            "once", CFG)
+        self.assertEqual(meeting.split_after_silence_minutes, 2.0)
+        self.assertIsNone(default.split_after_silence_minutes)
+        self.assertEqual(save.call_args_list[0].args[0], [meeting])
+
+    def test_the_session_waits_at_least_as_long_as_the_stop_interval(self):
+        from smartrecord.session import silence_limits
+
+        self.assertEqual(silence_limits(CFG), (300, 1800))
+        self.assertEqual(silence_limits({**CFG, "split_after_silence_minutes": 1}), (60, 1800))
+        self.assertEqual(silence_limits({**CFG, "split_after_silence_minutes": 45}), (2700, 2700))
+
+    def test_commands_hand_the_value_to_the_session(self):
+        from types import SimpleNamespace
+
+        from smartrecord import cli
+
+        def started_with(command, args, meeting=None):
+            with mock.patch("smartrecord.session.Session") as session, mock.patch.object(cli, "setup_logging"), \
+                    mock.patch.object(config, "find_meeting", return_value=meeting):
+                command(SimpleNamespace(**args), dict(CFG))
+            return session.call_args.args[0]["split_after_silence_minutes"]
+
+        self.assertEqual(started_with(cli.cmd_join, {"id": "x"}, self.meeting(1.0)), 1.0)
+        self.assertEqual(started_with(cli.cmd_join, {"id": "x"}, self.meeting()), 5)
+        record = {"link": "https://www.youtube.com/watch?v=x", "title": "", "app": None}
+        self.assertEqual(started_with(cli.cmd_record, {**record, "silence": 2.0}), 2.0)
+        self.assertEqual(started_with(cli.cmd_record, {**record, "silence": None}), 5)
+
+    def test_the_command_line_checks_the_value(self):
+        from smartrecord import cli
+
+        self.assertEqual(cli.build_parser().parse_args(["record", "x", "--silence", "1,5"]).silence, 1.5)
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(["add", "x", "--at", "14:00", "--silence", "0"])
+
+
+class FakeIcon:
+    """Records what a session does to its notification-area icon."""
+
+    def __init__(self):
+        self.calls = []
+
+    def show(self, kind, since=None):
+        self.calls.append(kind)
+
+    def close(self):
+        self.calls.append("closed")
+
+
+class TrayIconTests(unittest.TestCase):
+    """The icon next to the clock: what it says, how it looks, what a double click does, and that it can
+    never get in the way of a recording."""
+
+    def test_the_hint_says_what_is_happening(self):
+        recording = tray.tooltip(tray.RECORDING, "Weekly sync", since=1000, now=1000 + 12 * 60 + 5)
+        self.assertIn("recording in progress", recording)
+        self.assertIn("Weekly sync - 12 min", recording)
+        self.assertIn("Double-click", recording)
+        self.assertIn("waiting for sound", tray.tooltip(tray.WAITING, "Weekly sync", 0, 0))
+        self.assertIn("saving", tray.tooltip(tray.SAVING, "Weekly sync", 0, 0))
+
+    def test_the_time_recorded_so_far(self):
+        for seconds, expected in ((-3, "under 1 min"), (5, "under 1 min"), (60, "1 min"), (3599, "59 min"),
+                                  (3600, "1 h 00 min"), (5400, "1 h 30 min")):
+            with self.subTest(seconds=seconds):
+                self.assertIn(f"T - {expected}", tray.tooltip(tray.RECORDING, "T", 0, seconds))
+
+    def test_the_hint_always_fits_what_windows_displays(self):
+        for kind in (tray.WAITING, tray.RECORDING, tray.SAVING):
+            with self.subTest(kind=kind):
+                text = tray.tooltip(kind, "A very long meeting title " * 12, 0, 10 ** 6)
+                self.assertLessEqual(len(text), 127)
+                self.assertIn("…", text)  # the title is shortened, not the rest
+
+    def test_icons_have_the_right_size_and_transparent_corners(self):
+        for size in (16, 20, 24, 32):
+            for kind in (tray.WAITING, tray.RECORDING):
+                with self.subTest(size=size, kind=kind):
+                    pixels = tray.render(kind, size)
+                    self.assertEqual(len(pixels), size * size * 4)
+                    self.assertEqual(pixels[3], 0)  # top left corner: transparent
+                    centre = (size // 2 * size + size // 2) * 4
+                    blue, green, red, alpha = pixels[centre:centre + 4]
+                    self.assertEqual(alpha, 255)
+                    if kind == tray.RECORDING:  # a red dot...
+                        self.assertTrue(red > 200 and green < 80 and blue < 80)
+                    else:  # ...or a hollow ring: the dark background in the middle
+                        self.assertLess(max(red, green, blue), 60)
+
+    def test_the_structure_given_to_windows_has_the_documented_size(self):
+        import ctypes
+
+        self.assertEqual(ctypes.sizeof(tray.NOTIFYICONDATAW), 976 if ctypes.sizeof(ctypes.c_void_p) == 8 else 956)
+
+    def test_the_window_is_found_by_its_title(self):
+        from smartrecord import __version__
+
+        self.assertTrue(tray.WINDOW_TITLE.fullmatch(f"SmartRecord {__version__}"))  # what the window is called
+        self.assertTrue(tray.WINDOW_TITLE.fullmatch("SmartRecord 0.9.12"))  # a window left open by another version
+        for other in ("SmartRecord", "SmartRecord - setup check", "My SmartRecord 1.2.0", "SmartRecord 1.2.0 (copy)"):
+            with self.subTest(title=other):
+                self.assertIsNone(tray.WINDOW_TITLE.fullmatch(other))
+
+    def test_double_click_opens_the_window_once(self):
+        opening = mock.Mock()
+        opening.poll.return_value = None  # still running
+        with mock.patch.object(tray, "find_window", return_value=None), mock.patch.object(tray, "_u32"), \
+                mock.patch.object(tray, "_window_process", None), \
+                mock.patch.object(scheduler, "launch", return_value=opening) as launch:
+            tray.open_window()
+            tray.open_window()  # a second double click while the window is still opening
+            launch.assert_called_once_with()  # no arguments: the window
+            opening.poll.return_value = 0  # closed since
+            tray.open_window()
+            self.assertEqual(launch.call_count, 2)
+
+    def test_double_click_brings_an_open_window_to_the_front(self):
+        with mock.patch.object(tray, "find_window", return_value=1234), mock.patch.object(tray, "_u32") as user32, \
+                mock.patch.object(scheduler, "launch") as launch:
+            user32.IsIconic.return_value = True  # minimised
+            tray.open_window()
+        launch.assert_not_called()
+        user32.ShowWindow.assert_called_once_with(1234, tray.SW_RESTORE)
+        user32.SetForegroundWindow.assert_called_once_with(1234)
+
+    def test_the_window_is_started_detached_from_the_session(self):
+        # It must outlive the recording session that opened it (the user may keep it open afterwards).
+        with mock.patch.object(scheduler.subprocess, "Popen") as popen:
+            scheduler.launch()
+        command = popen.call_args.args[0]
+        self.assertEqual(command, scheduler.command_line())
+        self.assertNotIn("join", command)  # no command: the window
+        flags = popen.call_args.kwargs["creationflags"]
+        self.assertTrue(flags & scheduler.subprocess.DETACHED_PROCESS)
+        self.assertTrue(flags & scheduler.subprocess.CREATE_NEW_PROCESS_GROUP)
+
+    def test_a_broken_icon_never_stops_the_session(self):
+        with mock.patch.object(tray.TrayIcon, "start", side_effect=OSError("no taskbar")), \
+                self.assertLogs("smartrecord.tray", "WARNING"):  # the reason is logged, nothing else happens
+            self.assertIs(tray.start("Sync"), tray.NO_ICON)
+        with mock.patch.object(tray.TrayIcon, "start", return_value=False), \
+                self.assertLogs("smartrecord.tray", "WARNING"):  # did not come up in time
+            self.assertIs(tray.start("Sync"), tray.NO_ICON)
+        self.assertIs(tray.start("Sync", enabled=False), tray.NO_ICON)  # the tray_icon setting
+        tray.NO_ICON.show(tray.RECORDING)  # the stand-in accepts everything
+        tray.NO_ICON.close()
+
+    def test_status_changes_reach_the_icon(self):
+        from smartrecord.session import Session
+
+        session = Session(CFG, "Sync")
+        session.icon = FakeIcon()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(config, "LOG_DIR", Path(folder)), \
+                mock.patch.object(config, "STATUS_FILE", Path(folder, "status.json")):
+            for state in ("waiting", "recording", "saving", "in meeting, waiting for sound", "finished"):
+                session._status(state)
+        self.assertEqual(session.icon.calls, [tray.WAITING, tray.RECORDING, tray.SAVING, tray.WAITING])
+
+    def test_the_icon_is_removed_even_when_the_session_fails(self):
+        from smartrecord import session as session_module
+
+        for setting in (True, False):
+            icon = FakeIcon()
+            with self.subTest(tray_icon=setting), \
+                    mock.patch.object(session_module.winutil, "SessionLock") as lock, \
+                    mock.patch.object(session_module.winutil, "keep_awake"), \
+                    mock.patch.object(session_module.tray, "start", return_value=icon) as start, \
+                    mock.patch.object(session_module.Session, "_run", side_effect=RuntimeError("boom")), \
+                    mock.patch.object(session_module.Session, "_status"):
+                lock.return_value.acquire.return_value = True
+                with self.assertRaises(RuntimeError):
+                    session_module.Session({**CFG, "tray_icon": setting}, "Sync").run()
+            start.assert_called_once_with("Sync", setting)
+            self.assertEqual(icon.calls, ["closed"])
+            lock.return_value.release.assert_called_once()
 
 
 class ConfigTests(unittest.TestCase):

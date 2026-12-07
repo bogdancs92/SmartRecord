@@ -1,4 +1,4 @@
-"""Settings (config.json) and scheduled meetings (meetings.json), stored next to the app."""
+"""Settings (config.json) and scheduled meetings (meetings.json), plus where the program keeps its files."""
 from __future__ import annotations
 
 import copy
@@ -7,16 +7,26 @@ import logging
 import os
 import re
 import secrets
+import sys
 import unicodedata
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-APP_DIR = Path(__file__).resolve().parent.parent
-CONFIG_FILE = APP_DIR / "config.json"
-MEETINGS_FILE = APP_DIR / "meetings.json"
-LOG_DIR = APP_DIR / "logs"
+FROZEN = bool(getattr(sys, "frozen", False))  # True inside the packaged SmartRecord.exe
+# Where the program lives: the project folder, or the folder SmartRecord.exe is installed in.
+PROGRAM_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent.parent
+# Where settings, meetings and logs live: next to the sources while developing, per user once installed
+# (the install folder is read-only for normal users).
+DATA_DIR = (
+    Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "SmartRecord"
+    if FROZEN
+    else PROGRAM_DIR
+)
+CONFIG_FILE = DATA_DIR / "config.json"
+MEETINGS_FILE = DATA_DIR / "meetings.json"
+LOG_DIR = DATA_DIR / "logs"
 STATUS_FILE = LOG_DIR / "status.json"
 
 # Every setting is documented in README.md.
@@ -30,6 +40,7 @@ DEFAULT_CONFIG: dict = {
     "leave_after_silence_minutes": 30,
     "keep_after_last_sound_seconds": 15,
     "max_hours": 8,
+    "tray_icon": True,
     "leave_meeting_when_done": True,
     "video_fps": 15,
     "video_codec_args": ["-c:v", "libx264", "-preset", "veryfast", "-crf", "28"],
@@ -56,8 +67,13 @@ def load_config() -> dict:
     return cfg
 
 
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)  # the data folder does not exist before the first run
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def save_config(cfg: dict) -> None:
-    CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_json(CONFIG_FILE, cfg)
 
 
 def apply_overrides(cfg: dict, overrides: list[str]) -> dict:
@@ -89,23 +105,42 @@ class Meeting:
     link: str
     start: str  # local time, "YYYY-MM-DDTHH:MM"
     repeat: str = "once"  # once | daily | weekdays | weekly | biweekly
+    # This meeting's own "stop after N minutes without sound"; None = the setting in config.json.
+    split_after_silence_minutes: float | None = None
 
 
 def load_meetings() -> list[Meeting]:
     if not MEETINGS_FILE.exists():
         return []
+    known = {field.name for field in fields(Meeting)}  # ignore fields a newer version may have added
     data = json.loads(MEETINGS_FILE.read_text(encoding="utf-8"))
-    return [Meeting(**item) for item in data]
+    return [Meeting(**{key: value for key, value in item.items() if key in known}) for item in data]
 
 
 def save_meetings(meetings: list[Meeting]) -> None:
-    MEETINGS_FILE.write_text(
-        json.dumps([asdict(m) for m in meetings], indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    _write_json(MEETINGS_FILE, [asdict(m) for m in meetings])
 
 
 def find_meeting(meeting_id: str) -> Meeting | None:
     return next((m for m in load_meetings() if m.id == meeting_id), None)
+
+
+def for_meeting(cfg: dict, meeting: Meeting) -> dict:
+    """The settings to use for one meeting: its own silence interval, if it has one, replaces the general one."""
+    if meeting.split_after_silence_minutes is None:
+        return cfg
+    return {**cfg, "split_after_silence_minutes": meeting.split_after_silence_minutes}
+
+
+def parse_minutes(text: str, minimum: float = 0.5, maximum: float = 180) -> float:
+    """Minutes as a person types them ("5", "0.5" or "0,5"): a number from `minimum` to `maximum`."""
+    try:
+        value = float(str(text).strip().replace(",", "."))
+    except ValueError:
+        value = float("nan")
+    if not minimum <= value <= maximum:  # also false for nan
+        raise ValueError(f"Enter a number of minutes between {minimum:g} and {maximum:g} (not {str(text).strip()!r}).")
+    return value
 
 
 def slug(text: str, max_length: int = 24) -> str:

@@ -1,6 +1,6 @@
 [project]
 name = "smartrecord"
-version = "1.0.0"
+version = "1.2.0"
 description = "Joins online meetings on schedule and records them while people talk (Windows)."
 requires-python = ">=3.10"
 # Dependencies are pinned in requirements.txt (installed by setup.bat).

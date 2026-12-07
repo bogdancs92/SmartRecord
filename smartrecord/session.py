@@ -16,7 +16,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import config, links, winutil
+from . import config, links, tray, winutil
 from .recorder import Recording, find_ffmpeg
 from .winaudio import SessionMeter, device_name
 
@@ -42,18 +42,36 @@ def _minutes(value: float) -> str:
     return f"{value:g} min"
 
 
+def silence_limits(cfg: dict) -> tuple[float, float]:
+    """Seconds of silence after which a recording is closed, and after which the whole session ends.
+
+    The session never gives up before the recording is closed: asking to wait 45 minutes of silence while
+    `leave_after_silence_minutes` is 30 would otherwise end the session at 30.
+    """
+    split_after = float(cfg["split_after_silence_minutes"]) * 60
+    leave_after = max(float(cfg["leave_after_silence_minutes"]) * 60, split_after)
+    return split_after, leave_after
+
+
 class Session:
+    # What the icon in the notification area shows for each status written below.
+    ICON_STATES = {"waiting": tray.WAITING, "in meeting, waiting for sound": tray.WAITING,
+                   "recording": tray.RECORDING, "saving": tray.SAVING}
+
     def __init__(self, cfg: dict, title: str, link: str | None = None, apps: set[str] | None = None):
         self.cfg = cfg
         self.title = title
         self.link = link
         self.apps = {a.lower() for a in apps} if apps else None
         self.saved: list[Path] = []
+        self.icon = tray.NO_ICON  # the notification-area icon, shown by run()
 
-    # -- status shown by the GUI ---------------------------------------------
+    # -- status shown by the GUI and by the icon in the notification area ----
     def _status(self, state: str, **extra) -> None:
+        if state in self.ICON_STATES:
+            self.icon.show(self.ICON_STATES[state])
         try:
-            config.LOG_DIR.mkdir(exist_ok=True)
+            config.LOG_DIR.mkdir(parents=True, exist_ok=True)
             data = {"state": state, "title": self.title, "pid": os.getpid(), "since": time.time(), **extra}
             config.STATUS_FILE.write_text(json.dumps(data), encoding="utf-8")
         except OSError:
@@ -66,8 +84,10 @@ class Session:
             return 2
         winutil.keep_awake(True)
         try:
+            self.icon = tray.start(self.title, bool(self.cfg.get("tray_icon", True)))
             return self._run(lock)
         finally:
+            self.icon.close()
             winutil.keep_awake(False)
             self._status("finished", files=[str(p) for p in self.saved])
             lock.release()
@@ -99,8 +119,7 @@ class Session:
 
         threshold = float(cfg["sound_threshold"])
         wait_limit = float(cfg["wait_for_sound_minutes"]) * 60
-        split_after = float(cfg["split_after_silence_minutes"]) * 60
-        leave_after = float(cfg["leave_after_silence_minutes"]) * 60
+        split_after, leave_after = silence_limits(cfg)
         max_seconds = float(cfg["max_hours"]) * 3600
         tail = float(cfg["keep_after_last_sound_seconds"])
 
@@ -143,7 +162,7 @@ class Session:
                 elif last_sound is None and now - started > wait_limit:
                     reason = f"nobody was heard during the first {_minutes(cfg['wait_for_sound_minutes'])}"
                 elif last_sound is not None and now - last_sound > leave_after:
-                    reason = f"silence for {_minutes(cfg['leave_after_silence_minutes'])}"
+                    reason = f"silence for {_minutes(leave_after / 60)}"
                 elif window_class and now >= next_window_check:
                     next_window_check = now + 2
                     if winutil.window_exists(window_class):
@@ -199,6 +218,7 @@ class Session:
     def _finish(self, recording: Recording, last_sound_epoch: float | None, tail: float,
                 sound_seconds: float) -> bool:
         """Stops a recording; returns False if nothing worth keeping was recorded."""
+        self._status("saving", file=str(recording.output))
         keep_until = last_sound_epoch + tail if last_sound_epoch is not None else None
         log.info("Finishing %s ...", recording.output.name)
         path = recording.stop(keep_until)

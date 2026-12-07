@@ -18,7 +18,7 @@ def setup_logging(name: str | None = None) -> None:
     if sys.stderr is not None:  # pythonw (Task Scheduler) has no console
         handlers.append(logging.StreamHandler(sys.stderr))
     if name:
-        config.LOG_DIR.mkdir(exist_ok=True)
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
         path = config.LOG_DIR / f"{datetime.now():%Y-%m-%d_%H-%M-%S}_{config.slug(name)}.log"
         handlers.append(logging.FileHandler(path, encoding="utf-8"))
     logging.basicConfig(
@@ -30,12 +30,22 @@ def setup_logging(name: str | None = None) -> None:
     )
 
 
+def silence_option(text: str) -> float:
+    """argparse type of --silence: minutes of silence after which the recording is saved and stopped."""
+    try:
+        return config.parse_minutes(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def cmd_add(args, cfg) -> int:
     start = scheduler.parse_when(args.at)
-    meeting = scheduler.add_meeting(args.link, args.title, start, args.repeat, cfg)
+    meeting = scheduler.add_meeting(args.link, args.title, start, args.repeat, cfg, args.silence)
     print(f"Scheduled '{meeting.title}' ({scheduler.REPEATS[meeting.repeat]}), "
           f"first start {start:%a %Y-%m-%d %H:%M}; SmartRecord joins "
           f"{cfg['join_early_minutes']:g} min early. id: {meeting.id}")
+    if args.silence is not None:
+        print(f"The recording stops after {args.silence:g} min without sound.")
     note = links.resolve(meeting.link, cfg).note
     if note:
         print("Note:", note)
@@ -51,7 +61,9 @@ def cmd_list(args, cfg) -> int:
         when = f"{upcoming:%a %Y-%m-%d %H:%M}" if upcoming else "done"
         missing = "" if scheduler.is_installed(meeting.id) else "  [task missing: run sync]"
         print(f"{meeting.id:32} {when:20} {scheduler.REPEATS[meeting.repeat]:13} {meeting.title}{missing}")
-        print(f"{'':32} {links.redact(meeting.link)}")
+        silence = meeting.split_after_silence_minutes
+        stops = f"   [stops after {silence:g} min without sound]" if silence is not None else ""
+        print(f"{'':32} {links.redact(meeting.link)}{stops}")
     return 0
 
 
@@ -72,7 +84,7 @@ def cmd_join(args, cfg) -> int:
         log.error("No scheduled meeting with id %s (was it removed?)", args.id)
         return 1
     log.info("Scheduled meeting '%s' starting", meeting.title)
-    return Session(cfg, meeting.title, meeting.link).run()
+    return Session(config.for_meeting(cfg, meeting), meeting.title, meeting.link).run()
 
 
 def cmd_record(args, cfg) -> int:
@@ -80,6 +92,8 @@ def cmd_record(args, cfg) -> int:
 
     title = args.title or ("Meeting" if args.link else "Recording")
     setup_logging(title)
+    if args.silence is not None:
+        cfg = {**cfg, "split_after_silence_minutes": args.silence}
     return Session(cfg, title, args.link, set(args.app) if args.app else None).run()
 
 
@@ -128,6 +142,16 @@ def cmd_sync(args, cfg) -> int:
     return 1 if problems else 0
 
 
+def cmd_unschedule(args, cfg) -> int:
+    removed = scheduler.uninstall_all()
+    print(f"Removed {len(removed)} entr{'y' if len(removed) == 1 else 'ies'} that start this copy of SmartRecord "
+          "from the Task Scheduler. The meetings stay in the list; 'sync' registers them again.")
+    others = scheduler.installed_ids()
+    if others:
+        print(f"Left {len(others)} entr{'y' if len(others) == 1 else 'ies'} of another copy of SmartRecord alone.")
+    return 0
+
+
 def cmd_gui(args, cfg) -> int:
     from .gui import run
 
@@ -138,6 +162,7 @@ def cmd_gui(args, cfg) -> int:
 COMMANDS = {
     "gui": cmd_gui, "add": cmd_add, "list": cmd_list, "remove": cmd_remove, "join": cmd_join,
     "record": cmd_record, "stop": cmd_stop, "meter": cmd_meter, "doctor": cmd_doctor, "sync": cmd_sync,
+    "unschedule": cmd_unschedule,
 }
 
 
@@ -161,6 +186,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--at", required=True, help="start time: '2026-12-08 14:00', '08/12/2026 14:00' or '14:00'")
     p.add_argument("--title", default="", help="name used for the recording files")
     p.add_argument("--repeat", choices=list(scheduler.REPEATS), default="once")
+    p.add_argument("--silence", type=silence_option, metavar="MINUTES",
+                   help="stop recording after this many minutes without sound (default: the setting in config.json)")
     command("list", "show scheduled meetings")
     p = command("remove", "delete a scheduled meeting")
     p.add_argument("id")
@@ -171,11 +198,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--title", default="")
     p.add_argument("--app", action="append", metavar="EXE",
                    help="only listen to this app's sound, e.g. zoom.exe (repeatable; default: any app)")
+    p.add_argument("--silence", type=silence_option, metavar="MINUTES",
+                   help="stop recording after this many minutes without sound (default: the setting in config.json)")
     command("stop", "stop the running recording session (stays in the meeting)")
     p = command("meter", "show live sound levels per app, to check or tune sound_threshold")
     p.add_argument("--seconds", type=float, default=30)
     command("doctor", "check the setup")
     command("sync", "re-create all Task Scheduler entries (after moving the folder or editing settings)")
+    command("unschedule", "remove this copy's entries from the Task Scheduler (the uninstaller does this)")
     return parser
 
 

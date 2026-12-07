@@ -1,0 +1,24 @@
+SmartRecord is installed. Before your first recording:
+
+1. Install the Zoom desktop app (Zoom Workplace, https://zoom.us/download) and sign in.
+
+2. In Zoom > Settings > Audio, tick
+      "Automatically join audio by computer when joining a meeting".
+   Without it Zoom plays no sound, so nothing gets recorded.
+
+3. In SmartRecord, click "Check setup": it tells you what is still missing.
+
+4. Paste a meeting link, choose the date and time, click "Schedule".
+   You can close the window: Windows starts SmartRecord by itself 2 minutes before the meeting.
+
+5. While a recording session runs, an icon sits next to the clock (red dot = recording,
+   amber ring = waiting for sound). Double-click it to open the SmartRecord window and stop the
+   recording. If you cannot see the icon, click the ^ arrow and drag it next to the clock once.
+
+At meeting time the PC must be on (or asleep, with "Allow wake timers" enabled in
+Power Options) and your Windows session open and unlocked.
+
+Recordings are saved in Videos\SmartRecord.
+Settings, the meeting list and logs are in %LOCALAPPDATA%\SmartRecord.
+
+Make sure you are allowed to record: in many countries the participants must be told.

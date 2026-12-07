@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 
-from . import config, links, scheduler
+from . import __version__, config, links, scheduler
 from .recorder import find_ffmpeg
 
 OK, WARN, FAIL, INFO = "OK", "WARN", "FAIL", "INFO"
@@ -25,6 +25,7 @@ def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
     def add(status: str, title: str, detail: str = "") -> None:
         results.append((status, title, detail))
 
+    add(INFO, "SmartRecord", f"version {__version__}; settings, schedule and logs are in {config.DATA_DIR}")
     no_window = subprocess.CREATE_NO_WINDOW
     try:
         ffmpeg = find_ffmpeg(cfg["ffmpeg_path"])
@@ -42,7 +43,9 @@ def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
         else:
             add(FAIL, "Screen capture", grab.stderr.strip()[-300:])
     except Exception as exc:  # noqa: BLE001 - report anything
-        add(FAIL, "ffmpeg", f"{exc}. Reinstall with: .venv\\Scripts\\pip install imageio-ffmpeg")
+        reinstall = ("Reinstall SmartRecord." if config.FROZEN
+                     else "Reinstall: .venv\\Scripts\\pip install imageio-ffmpeg")
+        add(FAIL, "ffmpeg", f"{exc}. {reinstall}")
 
     try:
         from .winaudio import AudioCapture, output_device_names

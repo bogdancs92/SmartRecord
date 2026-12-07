@@ -3,33 +3,34 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import subprocess
 import threading
 import tkinter as tk
 from datetime import datetime, timedelta
+from pathlib import Path
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from . import config, links, scheduler, winutil
+from . import __version__, config, links, scheduler, winutil
 
+log = logging.getLogger(__name__)
 REPEAT_KEYS = {label: key for key, label in scheduler.REPEATS.items()}
+ICON = Path(__file__).with_name("smartrecord.ico")
 
 
 def launch(*args: str) -> None:
     """Runs `smartrecord <args>` in the background; it keeps going if this window is closed."""
-    subprocess.Popen(
-        [scheduler.python_for_tasks(), "-m", "smartrecord", *args],
-        cwd=config.APP_DIR,
-        creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
-        close_fds=True,
-    )
+    scheduler.launch(*args)
 
 
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("SmartRecord")
+        self.title(f"SmartRecord {__version__}")  # tray.py finds this window by its title: keep the format
+        if ICON.exists():
+            self.iconbitmap(default=str(ICON))  # also used by the "setup check" window
         self.ui_scale = self.winfo_fpixels("1i") / 96  # 1.25 on a display scaled to 125 %
         self.geometry(f"{self.px(900)}x{self.px(580)}")
         self.minsize(self.px(780), self.px(500))
@@ -46,6 +47,9 @@ class App(tk.Tk):
         self._build_status()
         self.refresh()
         self.after(300, self._poll_status)
+        self._repaired: list[tuple[list[str], list[str]]] = []
+        threading.Thread(target=self._repair_schedule, daemon=True).start()
+        self.after(500, self._show_repair_result)
 
     def px(self, pixels: int) -> int:
         return round(pixels * self.ui_scale)
@@ -76,14 +80,25 @@ class App(tk.Tk):
         ttk.Label(row, text="(YYYY-MM-DD  HH:MM)", foreground="gray").pack(side="left", padx=6)
         ttk.Combobox(row, textvariable=self.repeat_var, values=list(REPEAT_KEYS), state="readonly",
                      width=14).pack(side="left", padx=(12, 0))
+
+        # How long without sound ends the recording. It starts at the general setting (config.json) and
+        # applies to this recording or meeting only.
+        self.silence_var = tk.StringVar(value=f"{self._default_silence():g}")
+        row = ttk.Frame(box)
+        row.grid(row=3, column=1, sticky="ew", pady=(6, 0))
+        ttk.Label(box, text="Stop after").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        # The buttons are packed first so that they are never the ones cut off in a narrow window.
         ttk.Button(row, text="Join & record now", command=self.record_link_now).pack(side="right")
         ttk.Button(row, text="Schedule", command=self.schedule).pack(side="right", padx=6)
+        ttk.Spinbox(row, from_=1, to=180, increment=1, width=5, textvariable=self.silence_var).pack(side="left")
+        ttk.Label(row, text="min without sound").pack(side="left", padx=(6, 0))
+        ttk.Label(row, text="(for this recording or meeting)", foreground="gray").pack(side="left", padx=6)
 
     def _build_list(self) -> None:
         box = ttk.LabelFrame(self, text=" Scheduled meetings ", padding=10)
         box.pack(fill="both", expand=True, padx=12, pady=6)
         columns = {"title": ("Title", 200), "next": ("Next start", 150), "repeat": ("Repeat", 100),
-                   "link": ("Link", 360)}
+                   "silence": ("Stop after", 90), "link": ("Link", 320)}
         self.tree = ttk.Treeview(box, columns=list(columns), show="headings", height=8, selectmode="browse")
         for key, (label, width) in columns.items():
             self.tree.heading(key, text=label)
@@ -117,8 +132,35 @@ class App(tk.Tk):
         for m in sorted(meetings, key=lambda m: scheduler.next_start(m) or datetime.max):
             upcoming = scheduler.next_start(m)
             when = f"{upcoming:%a %Y-%m-%d %H:%M}" if upcoming else "(past)"
+            silence = m.split_after_silence_minutes
+            silence = self._default_silence() if silence is None else silence
             self.tree.insert("", "end", iid=m.id, values=(m.title, when, scheduler.REPEATS[m.repeat],
-                                                          links.redact(m.link)))
+                                                          f"{silence:g} min", links.redact(m.link)))
+
+    def _repair_schedule(self) -> None:
+        """At start-up: register again the meetings whose Windows task is missing or starts another copy of
+        SmartRecord (after a reinstall or a move). Background thread: no tkinter calls here."""
+        try:
+            self._repaired.append(scheduler.repair(self.cfg))
+        except Exception:  # noqa: BLE001 - never get in the way of the window; "Repair schedule" shows details
+            log.exception("Could not check the Task Scheduler entries")
+            self._repaired.append(([], []))
+
+    def _show_repair_result(self, tries: int = 0) -> None:
+        if not self._repaired:
+            if tries < 120:  # the check takes a few seconds; stop waiting after a minute
+                self.after(500, self._show_repair_result, tries + 1)
+            return
+        fixed, problems = self._repaired.pop()
+        if fixed:
+            messagebox.showinfo(
+                "SmartRecord",
+                "These meetings were not registered with Windows any more (after a reinstall, or because "
+                "SmartRecord was moved). They are registered again:\n\n" + "\n".join(f"  • {t}" for t in fixed),
+                parent=self,
+            )
+        if problems:
+            messagebox.showerror("SmartRecord", "Could not register:\n\n" + "\n".join(problems), parent=self)
 
     def _selected(self) -> config.Meeting | None:
         selection = self.tree.selection()
@@ -154,6 +196,18 @@ class App(tk.Tk):
             return None
         return link, title or "Meeting"
 
+    def _default_silence(self) -> float:
+        """Minutes without sound after which a recording stops, as set in config.json."""
+        return float(self.cfg["split_after_silence_minutes"])
+
+    def _silence_minutes(self) -> float | None:
+        """The "Stop after" value, or None (after telling the user) when it is not a valid number of minutes."""
+        try:
+            return config.parse_minutes(self.silence_var.get())
+        except ValueError as exc:
+            messagebox.showwarning("SmartRecord", str(exc), parent=self)
+            return None
+
     def _warn_about(self, link: str) -> None:
         note = links.resolve(link, self.cfg).note
         if note:
@@ -164,29 +218,38 @@ class App(tk.Tk):
         values = self._link_and_title()
         if not values:
             return
+        silence = self._silence_minutes()
+        if silence is None:
+            return
         try:
             start = scheduler.parse_when(f"{self.date_var.get()} {self.time_var.get()}")
-            meeting = scheduler.add_meeting(values[0], values[1], start, REPEAT_KEYS[self.repeat_var.get()], self.cfg)
+            # A value equal to the general setting is not stored: that meeting keeps following config.json.
+            own_silence = None if silence == self._default_silence() else silence
+            meeting = scheduler.add_meeting(values[0], values[1], start, REPEAT_KEYS[self.repeat_var.get()],
+                                            self.cfg, own_silence)
         except (ValueError, scheduler.SchedulerError) as exc:
             messagebox.showerror("SmartRecord", str(exc), parent=self)
             return
         self.refresh()
         self.link_var.set("")
         self.title_var.set("")
+        self.silence_var.set(f"{self._default_silence():g}")  # the next meeting starts from the default again
         messagebox.showinfo(
             "SmartRecord",
             f"'{meeting.title}' is scheduled for {start:%A %d %B %Y at %H:%M}.\n\n"
             f"SmartRecord will join {self.cfg['join_early_minutes']:g} minutes early and record while "
-            "people talk. This window does not need to stay open.",
+            f"people talk. The recording is saved after {silence:g} minutes without sound. "
+            "This window does not need to stay open.",
             parent=self,
         )
         self._warn_about(meeting.link)
 
     def record_link_now(self) -> None:
         values = self._link_and_title()
-        if values:
+        silence = self._silence_minutes() if values else None
+        if values and silence is not None:
             self._warn_about(values[0])
-            launch("record", values[0], "--title", values[1])
+            launch("record", values[0], "--title", values[1], "--silence", f"{silence:g}")
             self.status_var.set("● Starting...")
 
     def record_selected_now(self) -> None:
@@ -219,7 +282,7 @@ class App(tk.Tk):
         os.startfile(folder)  # noqa: S606
 
     def open_logs(self) -> None:
-        config.LOG_DIR.mkdir(exist_ok=True)
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(config.LOG_DIR)  # noqa: S606
 
     def open_settings(self) -> None:

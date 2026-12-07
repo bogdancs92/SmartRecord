@@ -18,10 +18,29 @@ automatically) and the Windows sound system.
 6. The session ends when the **Zoom meeting window closes** (meeting over), after **30 minutes of
    silence**, or after **8 hours**. SmartRecord then leaves the meeting by closing Zoom.
 
-## Setup (once)
+While a session runs, an **icon sits next to the clock** (bottom right of the screen): a red dot when
+SmartRecord is recording, an amber ring while it waits for sound. Rest the mouse on it to read what it is
+doing; **double-click** it to open the SmartRecord window, where *Stop recording* is.
 
-1. Double-click **`setup.bat`**. It creates the Python environment, installs the dependencies
-   and checks everything. (Already done on this PC.)
+## Install and set up (once per PC)
+
+1. **Install SmartRecord.** Run **`SmartRecord-Setup-<version>.exe`**, the installer (about 40 MB; build it
+   with `build.bat`, see [Building the installer](#building-the-installer)). Python and ffmpeg are included.
+   - No administrator rights needed. It installs into `%LOCALAPPDATA%\Programs\SmartRecord` and adds a
+     Start menu entry (and a desktop icon if you tick it).
+   - It is not code-signed, so Windows may say "Windows protected your PC": click **More info**, then
+     **Run anyway**. (Only a code-signing certificate removes that warning.)
+   - Update: run a newer installer. Settings and meetings are kept.
+   - Uninstall: Windows Settings > Apps. It also removes the meetings from the Windows Task Scheduler and
+     asks whether to delete your settings and meeting list. Recordings are never deleted.
+   - Where things are: settings, meeting list and logs in `%LOCALAPPDATA%\SmartRecord`; recordings in
+     `Videos\SmartRecord`. `SmartRecord-cli.exe` (install folder) is the command-line version.
+   - If the program is reinstalled or its folder is moved, the window registers the meetings with
+     Windows again by itself the next time it opens.
+
+   Working from the source code instead (development PC): double-click **`setup.bat`** (creates the Python
+   environment, installs the dependencies and checks everything; already done on this PC), then use
+   `SmartRecord.bat`. Everything below applies to both.
 2. Install the **Zoom desktop app** (Zoom Workplace, https://zoom.us/download) and sign in.
    Without it, Zoom links open in the browser and need a click.
 3. In **Zoom > Settings**, set these once. They are what makes joining fully automatic:
@@ -45,25 +64,37 @@ Click **Check setup** in the window (or run `SmartRecord doctor`) to verify ever
 
 ## Use
 
-Double-click **`SmartRecord.bat`**:
+Open **SmartRecord** from the Start menu (from the source code: double-click **`SmartRecord.bat`**):
 
 - Paste the meeting **link**, give it a **title** (used for the file name), set the **date/time**
   and **repeat** (once, every day, Mon-Fri, every week, every 2 weeks), then click **Schedule**.
   You can close the window; the recording still happens.
+- **Stop after N min without sound**: how long a silence ends the recording. It starts at the general
+  value (5, the `split_after_silence_minutes` setting) and applies to the recording or meeting you start
+  or schedule with the form; the list shows it per meeting. The file is saved, cut 15 seconds after the
+  last sound, and if sound comes back a new part starts. Use a short value (1-2) for a video, and 5 or more
+  for meetings with pauses. From 0.5 to 180 minutes.
 - **Join & record now**: joins the pasted link immediately.
 - **Record selected now**: runs a scheduled meeting immediately.
 - **Stop recording**: saves the file and stops. You stay in the meeting.
+- **Icon next to the clock**: shown during a session, whether Task Scheduler or you started it. A red dot
+  means recording, an amber ring means waiting for sound (or saving the file). Hover for the details,
+  double-click to open this window and press *Stop recording*. Windows may put a new icon behind the **^**
+  arrow: drag it next to the clock once and it stays there. `"tray_icon": false` in `config.json` switches it off.
 - **Recordings / Logs / Settings**: open the recordings folder, the log files, `config.json`.
 - **Repair schedule**: re-creates the Windows tasks. Use it after moving the SmartRecord folder
   or changing `join_early_minutes`.
 
-The same from a terminal opened in the SmartRecord folder (in PowerShell, type `.\SmartRecord`):
+The same from a terminal opened in the SmartRecord folder (in PowerShell, type `.\SmartRecord`; with the
+installed program, use `SmartRecord-cli.exe` in its folder instead of `SmartRecord`):
 
 ```bat
 SmartRecord add "https://us02web.zoom.us/j/81234567890?pwd=..." --at "2026-12-08 14:00" --title "Weekly sync" --repeat weekly
 SmartRecord list
 SmartRecord remove weekly-sync-3f2a1b
+SmartRecord add "https://zoom.us/j/..." --at "2026-12-08 14:00" --title "Long talk" --silence 10
 SmartRecord record "https://zoom.us/j/..." --title "Ad-hoc call"
+SmartRecord record "https://www.youtube.com/watch?v=..." --title "Video" --silence 1
 SmartRecord record --app zoom.exe
 SmartRecord stop
 SmartRecord meter
@@ -77,6 +108,8 @@ can be changed for one run with `--set key=value`. Put links in quotes: they con
 
 ## Settings (`config.json`)
 
+The **Settings** button opens the file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `recordings_dir` | `""` = `Videos\SmartRecord` | Where files are saved |
@@ -84,10 +117,11 @@ can be changed for one run with `--set key=value`. Put links in quotes: they con
 | `join_early_minutes` | `2` | How early to join (click *Repair schedule* after changing) |
 | `sound_threshold` | `0.01` | Level (0-1) that counts as talking; check with `SmartRecord meter` |
 | `wait_for_sound_minutes` | `30` | Give up if nobody talks this long after joining |
-| `split_after_silence_minutes` | `5` | Close the current file after this much silence |
-| `leave_after_silence_minutes` | `30` | End the session after this much silence |
+| `split_after_silence_minutes` | `5` | Stop and save the recording after this many minutes without sound. The window's **Stop after** field and `--silence` change it for one recording or meeting |
+| `leave_after_silence_minutes` | `30` | End the session after this much silence (never less than the value above) |
 | `keep_after_last_sound_seconds` | `15` | Seconds kept after the last sound when a file is cut |
 | `max_hours` | `8` | Safety limit for one session |
+| `tray_icon` | `true` | Show the icon next to the clock during a session (double-click opens the window) |
 | `leave_meeting_when_done` | `true` | Close Zoom at the end (not when you press Stop) |
 | `video_fps` | `15` | Frames per second of the screen recording |
 | `video_codec_args` | x264 veryfast, CRF 28 | ffmpeg video options (lower CRF = better quality, bigger files) |
@@ -116,7 +150,7 @@ can be changed for one run with `--set key=value`. Put links in quotes: they con
 
 ## Troubleshooting
 
-- **Nothing recorded**: look at the newest file in `logs\`. During a meeting, run
+- **Nothing recorded**: look at the newest file in `logs\` (the **Logs** button). During a meeting, run
   `SmartRecord meter` to see which app makes sound and how loud. Adjust `sound_threshold` or
   `zoom_audio_apps` if needed. If Zoom's sound never shows up, SmartRecord switches to "any
   app" after 2 minutes.
@@ -124,15 +158,37 @@ can be changed for one run with `--set key=value`. Put links in quotes: they con
   link (`?pwd=...`).
 - **Meeting not ending**: it ends after `leave_after_silence_minutes` anyway. Zoom's window
   detection may need a new `zoom_meeting_window_class` after a big Zoom update.
+- **No icon next to the clock while recording**: Windows hides new icons behind the **^** arrow. Click the
+  arrow and drag the SmartRecord icon next to the clock; Windows remembers it. Also check that `tray_icon` is
+  `true` in `config.json`. If the icon is missing after Windows Explorer was restarted, it comes back within
+  seconds.
+
+## Building the installer
+
+Run **`build.bat`** (after `setup.bat` has run once). It runs the unit tests, packs the program with
+PyInstaller into `dist\SmartRecord\`, starts the result as a smoke test, and builds
+`dist\SmartRecord-Setup-<version>.exe` with Inno Setup. Install Inno Setup once with
+`winget install JRSoftware.InnoSetup`; without it you get a zip of the program instead (it runs from any
+folder). The build takes about a minute.
+
+- Change the version in `smartrecord\__init__.py` before building a new release.
+- The recipes are `packaging\SmartRecord.spec` (PyInstaller: `SmartRecord.exe` window and
+  `SmartRecord-cli.exe` console in one folder, ffmpeg bundled) and `packaging\SmartRecord.iss` (installer).
+- The bundled ffmpeg is a GPL build. `packaging\THIRD-PARTY-NOTICES.txt` is installed next to the program:
+  keep it with any copy you pass on, and check the license terms before distributing SmartRecord publicly.
 
 ## Files
 
 ```
-SmartRecord.bat      start (window) / command line
-setup.bat            one-time setup
+SmartRecord.bat      start (window) / command line, from the source code
+setup.bat            one-time setup of the source-code environment
+build.bat            builds the installer: dist\SmartRecord-Setup-<version>.exe
 config.json          settings          meetings.json   scheduled meetings
+                     (source-code version; the installed program keeps them in %LOCALAPPDATA%\SmartRecord)
 logs\                one log per session
 smartrecord\         the program (Python): session.py (logic), recorder.py (ffmpeg),
-                     winaudio.py (Windows sound), scheduler.py (Task Scheduler), gui.py, cli.py
+                     winaudio.py (Windows sound), scheduler.py (Task Scheduler), tray.py (icon next
+                     to the clock), gui.py, cli.py
+packaging\           PyInstaller recipe, Inno Setup script, icon generator, notices (used by build.bat)
 tests\               unit tests: .venv\Scripts\python -m unittest discover -s tests -t .
 ```

@@ -10,8 +10,10 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import sys
 from pathlib import Path
 
+from . import config
 from .winaudio import FFMPEG_INPUT_ARGS, AudioCapture
 
 log = logging.getLogger(__name__)
@@ -21,6 +23,11 @@ NO_WINDOW = subprocess.CREATE_NO_WINDOW
 def find_ffmpeg(configured: str = "") -> str:
     if configured:
         return configured
+    if config.FROZEN:  # the packaged program carries its own ffmpeg (packaging/SmartRecord.spec)
+        bundled = sorted((Path(getattr(sys, "_MEIPASS", config.PROGRAM_DIR)) / "ffmpeg").glob("ffmpeg*.exe"))
+        if not bundled:
+            raise FileNotFoundError("the ffmpeg that comes with SmartRecord is missing")
+        return str(bundled[0])
     import imageio_ffmpeg
 
     return imageio_ffmpeg.get_ffmpeg_exe()
