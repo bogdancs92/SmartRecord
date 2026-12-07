@@ -1,0 +1,133 @@
+"""Small Windows helpers: one-session-at-a-time lock, keep-awake, window lookup, folders, processes."""
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import uuid
+from ctypes import wintypes
+from pathlib import Path
+
+import psutil
+
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_u32 = ctypes.WinDLL("user32", use_last_error=True)
+_shell32 = ctypes.WinDLL("shell32")
+_ole32 = ctypes.WinDLL("ole32")
+
+_k32.CreateMutexW.restype = wintypes.HANDLE
+_k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+_k32.OpenMutexW.restype = wintypes.HANDLE
+_k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+_k32.CreateEventW.restype = wintypes.HANDLE
+_k32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+_k32.OpenEventW.restype = wintypes.HANDLE
+_k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+_k32.WaitForSingleObject.restype = wintypes.DWORD
+_k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_k32.SetEvent.argtypes = [wintypes.HANDLE]
+_k32.ResetEvent.argtypes = [wintypes.HANDLE]
+_k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+_k32.CloseHandle.argtypes = [wintypes.HANDLE]
+_k32.SetThreadExecutionState.restype = wintypes.DWORD
+_k32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+_u32.FindWindowW.restype = wintypes.HWND
+_u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+_shell32.SHGetKnownFolderPath.argtypes = [
+    ctypes.c_char_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)
+]
+_ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+
+WAIT_OBJECT_0, WAIT_ABANDONED = 0x0, 0x80
+SYNCHRONIZE, EVENT_MODIFY_STATE = 0x00100000, 0x0002
+_MUTEX_NAME = "Local\\SmartRecord.Session"
+_STOP_EVENT_NAME = "Local\\SmartRecord.Stop"
+FOLDERID_VIDEOS = "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}"
+
+
+class SessionLock:
+    """Allows one recording session at a time. A new session asks the running one to finish."""
+
+    def __init__(self) -> None:
+        self._mutex = _k32.CreateMutexW(None, False, _MUTEX_NAME)
+        self._stop = _k32.CreateEventW(None, False, False, _STOP_EVENT_NAME)  # auto-reset
+        self._owned = False
+
+    def acquire(self, timeout_seconds: float) -> bool:
+        if _k32.WaitForSingleObject(self._mutex, 0) in (WAIT_OBJECT_0, WAIT_ABANDONED):
+            self._owned = True
+        else:
+            _k32.SetEvent(self._stop)
+            waited = _k32.WaitForSingleObject(self._mutex, int(timeout_seconds * 1000))
+            self._owned = waited in (WAIT_OBJECT_0, WAIT_ABANDONED)
+        if self._owned:
+            _k32.ResetEvent(self._stop)  # a stop request aimed at the previous session is not for us
+        return self._owned
+
+    def stop_requested(self) -> bool:
+        return _k32.WaitForSingleObject(self._stop, 0) == WAIT_OBJECT_0
+
+    def release(self) -> None:
+        if self._owned:
+            _k32.ReleaseMutex(self._mutex)
+            self._owned = False
+        for handle in (self._mutex, self._stop):
+            if handle:
+                _k32.CloseHandle(handle)
+        self._mutex = self._stop = None
+
+
+def session_running() -> bool:
+    handle = _k32.OpenMutexW(SYNCHRONIZE, False, _MUTEX_NAME)
+    if not handle:
+        return False
+    _k32.CloseHandle(handle)
+    return True
+
+
+def request_stop() -> bool:
+    """Asks the running session (if any) to stop recording. Returns False if none is running."""
+    handle = _k32.OpenEventW(EVENT_MODIFY_STATE, False, _STOP_EVENT_NAME)
+    if not handle:
+        return False
+    _k32.SetEvent(handle)
+    _k32.CloseHandle(handle)
+    return True
+
+
+def keep_awake(on: bool) -> None:
+    """Prevents sleep and screen-off (and with it the screen saver/lock) while `on`."""
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x1, 0x2
+    _k32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if on else 0))
+
+
+def window_exists(class_name: str) -> bool:
+    return bool(_u32.FindWindowW(class_name, None))
+
+
+def videos_dir() -> Path:
+    path = ctypes.c_wchar_p()
+    guid = uuid.UUID(FOLDERID_VIDEOS).bytes_le
+    if _shell32.SHGetKnownFolderPath(guid, 0, None, ctypes.byref(path)) == 0 and path.value:
+        result = Path(path.value)
+        _ole32.CoTaskMemFree(path)
+        return result
+    return Path.home() / "Videos"
+
+
+def open_uri(uri: str) -> None:
+    os.startfile(uri)  # noqa: S606 - opens the meeting link with its registered app/browser
+
+
+def running(names: list[str] | set[str]) -> bool:
+    wanted = {n.lower() for n in names}
+    return any((p.info["name"] or "").lower() in wanted for p in psutil.process_iter(["name"]))
+
+
+def close_apps(names: list[str]) -> None:
+    for name in names:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/IM", name],
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )

@@ -1,0 +1,216 @@
+"""One recording session: join the meeting, record while people talk, leave when it is over.
+
+Timeline:
+  join -> wait until someone talks -> record -> silence for `split_after_silence_minutes`:
+  close the file (cut after the last words) -> talking again: new file ("part 2") -> ...
+  The session ends when the meeting window closes (Zoom), after `leave_after_silence_minutes`
+  of silence, after `max_hours`, or when asked to stop (GUI button / `smartrecord stop`).
+"""
+from __future__ import annotations
+
+import collections
+import json
+import logging
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+
+from . import config, links, winutil
+from .recorder import Recording, find_ffmpeg
+from .winaudio import SessionMeter, device_name
+
+log = logging.getLogger(__name__)
+
+POLL_SECONDS = 0.1
+TALK_WINDOW_SECONDS = 2.0  # "someone is talking" = sound in >= 5 polls (0.5 s) within 2 s
+TALK_MIN_POLLS = 5
+MIN_SOUND_SECONDS = 3.0  # a file with less sound than this (e.g. one notification chime) is deleted
+FALLBACK_TO_ANY_APP_AFTER = 120  # seconds without any sound session from the meeting app
+WINDOW_GONE_SECONDS = 60  # meeting window must stay closed this long (breakout rooms recreate it)
+
+
+def _unique(path: Path) -> Path:
+    candidate, n = path, 2
+    while candidate.exists() or candidate.with_suffix(".m4a").exists():
+        candidate = path.with_name(f"{path.stem} ({n}){path.suffix}")
+        n += 1
+    return candidate
+
+
+def _minutes(value: float) -> str:
+    return f"{value:g} min"
+
+
+class Session:
+    def __init__(self, cfg: dict, title: str, link: str | None = None, apps: set[str] | None = None):
+        self.cfg = cfg
+        self.title = title
+        self.link = link
+        self.apps = {a.lower() for a in apps} if apps else None
+        self.saved: list[Path] = []
+
+    # -- status shown by the GUI ---------------------------------------------
+    def _status(self, state: str, **extra) -> None:
+        try:
+            config.LOG_DIR.mkdir(exist_ok=True)
+            data = {"state": state, "title": self.title, "pid": os.getpid(), "since": time.time(), **extra}
+            config.STATUS_FILE.write_text(json.dumps(data), encoding="utf-8")
+        except OSError:
+            pass
+
+    def run(self) -> int:
+        lock = winutil.SessionLock()
+        if not lock.acquire(timeout_seconds=180):
+            log.error("Another recording session is still running and did not stop; giving up.")
+            return 2
+        winutil.keep_awake(True)
+        try:
+            return self._run(lock)
+        finally:
+            winutil.keep_awake(False)
+            self._status("finished", files=[str(p) for p in self.saved])
+            lock.release()
+
+    def _run(self, lock: winutil.SessionLock) -> int:
+        cfg = self.cfg
+        ffmpeg = find_ffmpeg(cfg["ffmpeg_path"])
+        out_dir = config.recordings_dir(cfg)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        apps, window_class, target = self.apps, None, None
+        if self.link:
+            target = links.resolve(self.link, cfg)
+            if target.note:
+                log.warning(target.note)
+            if target.platform == "zoom" and window_class_present(target.meeting_window_class):
+                log.info("Leaving the Zoom meeting that is already open, to join this one")
+                winutil.close_apps(target.close_apps)
+                time.sleep(3)
+            log.info("Opening the meeting (%s): %s", target.platform, links.redact(target.uri))
+            winutil.open_uri(target.uri)
+            if apps is None:
+                apps = target.apps
+            window_class = target.meeting_window_class
+        elif apps and apps & {a.lower() for a in cfg["zoom_audio_apps"]}:
+            window_class = cfg.get("zoom_meeting_window_class") or None
+        log.info("Listening for sound from: %s", ", ".join(sorted(apps)) if apps else "any app")
+        log.info("Recordings folder: %s", out_dir)
+
+        threshold = float(cfg["sound_threshold"])
+        wait_limit = float(cfg["wait_for_sound_minutes"]) * 60
+        split_after = float(cfg["split_after_silence_minutes"]) * 60
+        leave_after = float(cfg["leave_after_silence_minutes"]) * 60
+        max_seconds = float(cfg["max_hours"]) * 3600
+        tail = float(cfg["keep_after_last_sound_seconds"])
+
+        meter = SessionMeter()
+        started = time.monotonic()
+        recording: Recording | None = None
+        part = 0
+        last_sound: float | None = None  # monotonic
+        last_sound_epoch: float | None = None
+        loud = collections.deque()
+        apps_heard_from = False
+        window_seen, window_missing_since, next_window_check = False, None, 0.0
+        video_warned, part_sound = False, 0.0  # part_sound: seconds with sound in the current file
+        reason, meeting_ended = None, False
+        self._status("waiting")
+
+        try:
+            while reason is None:
+                time.sleep(POLL_SECONDS)
+                now = time.monotonic()
+                level, device_index, found = meter.level(apps)
+                apps_heard_from = apps_heard_from or found
+                if apps and not apps_heard_from and now - started > FALLBACK_TO_ANY_APP_AFTER:
+                    log.warning("No sound at all from %s so far; listening to every app instead",
+                                ", ".join(sorted(apps)))
+                    apps = None
+                if level >= threshold:
+                    last_sound, last_sound_epoch = now, time.time()
+                    loud.append(now)
+                    part_sound += POLL_SECONDS
+                while loud and loud[0] < now - TALK_WINDOW_SECONDS:
+                    loud.popleft()
+                talking = len(loud) >= TALK_MIN_POLLS
+
+                # --- is it over? ---------------------------------------------------
+                if lock.stop_requested():
+                    reason = "stop requested"
+                elif now - started > max_seconds:
+                    reason = f"maximum duration of {cfg['max_hours']} h reached"
+                elif last_sound is None and now - started > wait_limit:
+                    reason = f"nobody was heard during the first {_minutes(cfg['wait_for_sound_minutes'])}"
+                elif last_sound is not None and now - last_sound > leave_after:
+                    reason = f"silence for {_minutes(cfg['leave_after_silence_minutes'])}"
+                elif window_class and now >= next_window_check:
+                    next_window_check = now + 2
+                    if winutil.window_exists(window_class):
+                        if not window_seen:
+                            log.info("Joined: the meeting window is open")
+                        window_seen, window_missing_since = True, None
+                    elif window_seen:
+                        window_missing_since = window_missing_since or now
+                        if now - window_missing_since > WINDOW_GONE_SECONDS:
+                            reason, meeting_ended = "the meeting window closed (meeting ended)", True
+                if reason:
+                    break
+
+                # --- record while people talk ------------------------------------
+                if recording is None and talking:
+                    part += 1
+                    name = config.safe_filename(f"{datetime.now():%Y-%m-%d %H-%M} {self.title}")
+                    if part > 1:
+                        name += f" (part {part})"
+                    device_id = meter.device_id(device_index)
+                    recording = Recording(ffmpeg, _unique(out_dir / f"{name}.mp4"), cfg, device_id)
+                    recording.start()
+                    video_warned, part_sound = False, len(loud) * POLL_SECONDS
+                    log.info("Sound detected: recording to %s (sound from %s)",
+                             recording.output.name, device_name(device_id))
+                    self._status("recording", file=str(recording.output), part=part)
+                elif recording is not None and now - last_sound > split_after:
+                    log.info("Silence for %s: closing this recording",
+                             _minutes(cfg["split_after_silence_minutes"]))
+                    if not self._finish(recording, last_sound_epoch, tail, part_sound):
+                        part -= 1  # discarded: reuse its part number
+                    recording = None
+                    self._status("in meeting, waiting for sound", part=part)
+                if recording is not None and not video_warned and not recording.video_running():
+                    log.warning("Screen capture stopped (screen locked?); the sound is still being recorded")
+                    video_warned = True
+        except KeyboardInterrupt:
+            reason = "interrupted"
+        finally:
+            if recording is not None:
+                self._finish(recording, last_sound_epoch, tail, part_sound)
+
+        log.info("Session over: %s", reason)
+        # Leave only when we decided it's over; a manual stop leaves you in the meeting.
+        manual_stop = reason in ("stop requested", "interrupted")
+        if target and target.close_apps and cfg["leave_meeting_when_done"] and not (manual_stop or meeting_ended):
+            log.info("Leaving the meeting (closing %s)", ", ".join(target.close_apps))
+            winutil.close_apps(target.close_apps)
+        if not self.saved:
+            log.info("No recording was made.")
+        return 0 if self.saved else 1
+
+    def _finish(self, recording: Recording, last_sound_epoch: float | None, tail: float,
+                sound_seconds: float) -> bool:
+        """Stops a recording; returns False if nothing worth keeping was recorded."""
+        keep_until = last_sound_epoch + tail if last_sound_epoch is not None else None
+        log.info("Finishing %s ...", recording.output.name)
+        path = recording.stop(keep_until)
+        if path and sound_seconds < MIN_SOUND_SECONDS:
+            log.info("Deleted %s: only %.1f s of sound (a notification sound?)", path.name, sound_seconds)
+            path.unlink(missing_ok=True)
+            return False
+        if path:
+            self.saved.append(path)
+            log.info("Saved: %s", path)
+        return path is not None
+
+
+def window_class_present(class_name: str | None) -> bool:
+    return bool(class_name) and winutil.window_exists(class_name)

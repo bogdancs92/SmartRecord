@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+logs/
+_dev/
+# personal data: meeting links contain passcodes
+meetings.json
+config.json

@@ -1,0 +1,138 @@
+# SmartRecord
+
+Joins your online meetings at the scheduled time and records the **screen + sound while people
+are talking**. Windows 10/11. No OBS or Streamlabs needed: it records with ffmpeg (installed
+automatically) and the Windows sound system.
+
+## How it works
+
+1. **Windows Task Scheduler** starts SmartRecord 2 minutes before the meeting, even if SmartRecord
+   is closed, and wakes the PC from sleep if needed.
+2. It **opens the link**. Zoom links go straight into the Zoom desktop app (no browser prompt).
+3. It **listens to Zoom's sound only**, not to other apps, through Windows' per-app volume meter.
+   As soon as someone talks, it starts recording.
+4. It records the **whole screen** and the **computer's sound** into an MP4 file in
+   `Videos\SmartRecord`, named like `2026-12-08 14-00 Weekly sync.mp4`.
+5. After **5 minutes of silence** (a break), it closes the file and cuts the silent end.
+   When people talk again, a new file is started (`... (part 2).mp4`).
+6. The session ends when the **Zoom meeting window closes** (meeting over), after **30 minutes of
+   silence**, or after **8 hours**. SmartRecord then leaves the meeting by closing Zoom.
+
+## Setup (once)
+
+1. Double-click **`setup.bat`**. It creates the Python environment, installs the dependencies
+   and checks everything. (Already done on this PC.)
+2. Install the **Zoom desktop app** (Zoom Workplace, https://zoom.us/download) and sign in.
+   Without it, Zoom links open in the browser and need a click.
+3. In **Zoom > Settings**, set these once. They are what makes joining fully automatic:
+   - Audio: tick **"Automatically join audio by computer when joining a meeting"**. This one is
+     essential: without it Zoom plays no sound, so nothing gets recorded.
+   - Audio: tick "Always mute my microphone when joining a meeting".
+   - Video: tick "Turn off my video when joining a meeting" and untick "Always show video
+     preview dialog when joining a video meeting".
+   - Optional, General: "Enter full screen automatically when starting or joining a meeting".
+4. If you are not signed in to Zoom, put your name in `display_name` in `config.json`.
+   Otherwise Zoom asks for a name and waits.
+5. For unattended recordings:
+   - Keep the PC on or asleep, not shut down. To let SmartRecord wake it: Power Options >
+     advanced settings > Sleep > *Allow wake timers* = Enable.
+   - Keep your Windows session open and the screen unlocked. A locked screen gives a
+     sound-only recording (`.m4a`).
+
+   SmartRecord keeps the PC awake while it records.
+
+Click **Check setup** in the window (or run `SmartRecord doctor`) to verify everything.
+
+## Use
+
+Double-click **`SmartRecord.bat`**:
+
+- Paste the meeting **link**, give it a **title** (used for the file name), set the **date/time**
+  and **repeat** (once, every day, Mon-Fri, every week, every 2 weeks), then click **Schedule**.
+  You can close the window; the recording still happens.
+- **Join & record now**: joins the pasted link immediately.
+- **Record selected now**: runs a scheduled meeting immediately.
+- **Stop recording**: saves the file and stops. You stay in the meeting.
+- **Recordings / Logs / Settings**: open the recordings folder, the log files, `config.json`.
+- **Repair schedule**: re-creates the Windows tasks. Use it after moving the SmartRecord folder
+  or changing `join_early_minutes`.
+
+The same from a terminal opened in the SmartRecord folder (in PowerShell, type `.\SmartRecord`):
+
+```bat
+SmartRecord add "https://us02web.zoom.us/j/81234567890?pwd=..." --at "2026-12-08 14:00" --title "Weekly sync" --repeat weekly
+SmartRecord list
+SmartRecord remove weekly-sync-3f2a1b
+SmartRecord record "https://zoom.us/j/..." --title "Ad-hoc call"
+SmartRecord record --app zoom.exe
+SmartRecord stop
+SmartRecord meter
+SmartRecord doctor
+```
+
+`record <link>` joins and records now. `record --app zoom.exe` (no link) records the meeting you
+are already in. `meter` shows the live sound level of each app. Dates also accept
+`08/12/2026 14:00` (day first) or just `14:00` (today, or tomorrow if already past). Any setting
+can be changed for one run with `--set key=value`. Put links in quotes: they contain `&`.
+
+## Settings (`config.json`)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `recordings_dir` | `""` = `Videos\SmartRecord` | Where files are saved |
+| `display_name` | `""` | Name shown in Zoom if you are not signed in |
+| `join_early_minutes` | `2` | How early to join (click *Repair schedule* after changing) |
+| `sound_threshold` | `0.01` | Level (0-1) that counts as talking; check with `SmartRecord meter` |
+| `wait_for_sound_minutes` | `30` | Give up if nobody talks this long after joining |
+| `split_after_silence_minutes` | `5` | Close the current file after this much silence |
+| `leave_after_silence_minutes` | `30` | End the session after this much silence |
+| `keep_after_last_sound_seconds` | `15` | Seconds kept after the last sound when a file is cut |
+| `max_hours` | `8` | Safety limit for one session |
+| `leave_meeting_when_done` | `true` | Close Zoom at the end (not when you press Stop) |
+| `video_fps` | `15` | Frames per second of the screen recording |
+| `video_codec_args` | x264 veryfast, CRF 28 | ffmpeg video options (lower CRF = better quality, bigger files) |
+| `audio_bitrate` | `160k` | AAC sound quality |
+| `ffmpeg_path` | `""` | Use another ffmpeg instead of the bundled one |
+| `zoom_audio_apps` | `["zoom.exe"]` | Apps whose sound counts as the meeting |
+| `zoom_meeting_window_class` | `ZPContentViewWndClass` | Window that exists while in a Zoom meeting |
+
+## Good to know
+
+- **Other platforms** (Teams, Google Meet, Webex...): the link opens in its app or the browser.
+  You may have to click "Join" yourself. Recording then works the same way, using sound from
+  any app.
+- **Your microphone is not recorded**: only what the meeting plays. That's fine when you only
+  listen.
+- **Multiple screens**: all screens are recorded side by side.
+- **Size and load**: about 47% of one CPU core for the video (measured on this PC). Files are
+  small for static screens and larger with lots of movement, very roughly 100-400 MB per hour.
+- Files shorter than 3 seconds of sound (a notification chime, say) are deleted automatically.
+- **One meeting at a time**: when a scheduled meeting starts while another session is still
+  running, the running one saves its file and stops. If another Zoom meeting is open, it is closed
+  so the scheduled one can be joined.
+- If a session crashed, unfinished pieces are kept in `Videos\SmartRecord\_temp`. The `.mkv`
+  (video) and `.mka` (sound) files there play in VLC.
+- Make sure you are allowed to record. In many countries participants must be informed.
+
+## Troubleshooting
+
+- **Nothing recorded**: look at the newest file in `logs\`. During a meeting, run
+  `SmartRecord meter` to see which app makes sound and how loud. Adjust `sound_threshold` or
+  `zoom_audio_apps` if needed. If Zoom's sound never shows up, SmartRecord switches to "any
+  app" after 2 minutes.
+- **Zoom asks for a name, passcode or "Join audio"**: see Setup steps 3 and 4. Passcodes must be in the
+  link (`?pwd=...`).
+- **Meeting not ending**: it ends after `leave_after_silence_minutes` anyway. Zoom's window
+  detection may need a new `zoom_meeting_window_class` after a big Zoom update.
+
+## Files
+
+```
+SmartRecord.bat      start (window) / command line
+setup.bat            one-time setup
+config.json          settings          meetings.json   scheduled meetings
+logs\                one log per session
+smartrecord\         the program (Python): session.py (logic), recorder.py (ffmpeg),
+                     winaudio.py (Windows sound), scheduler.py (Task Scheduler), gui.py, cli.py
+tests\               unit tests: .venv\Scripts\python -m unittest discover -s tests -t .
+```
