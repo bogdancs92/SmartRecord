@@ -45,6 +45,28 @@ def _start_list_from(old_cfg: dict, new_cfg: dict) -> int:
                                f"{exc}") from None
 
 
+def keep_on_desktop(window: tk.Tk) -> None:
+    """Puts the whole window on the desktop: inside the desktop area of its screen, which is the screen without the
+    taskbar. Some PCs open it with its bottom (the buttons) under the taskbar. A window bigger than that area is made
+    smaller, and its minimum size with it."""
+    window.update_idletasks()  # the window is on the screen, placed by Windows
+    frame = int(window.wm_frame(), 16)  # the outer window: with the title bar and the borders
+    area = winutil.work_area(frame)
+    if area is None:
+        return
+    left, top, right, bottom = area
+    x0, y0, x1, y1 = winutil.window_rect(frame)
+    border_w = (x1 - x0) - window.winfo_width()  # the title bar and the borders are not part of the size
+    border_h = (y1 - y0) - window.winfo_height()
+    max_w, max_h = right - left - border_w, bottom - top - border_h
+    min_w, min_h = window.minsize()
+    width, height = min(window.winfo_width(), max_w), min(window.winfo_height(), max_h)
+    window.minsize(min(min_w, max_w), min(min_h, max_h))
+    x = min(max(x0, left), right - width - border_w)
+    y = min(max(y0, top), bottom - height - border_h)
+    window.geometry(f"{width}x{height}+{x}+{y}")
+
+
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -67,8 +89,9 @@ class App(tk.Tk):
         self._checking = False  # a look at the meeting list is queued or running
         self._dots = {state: self._make_dot(color) for state, color in DOT_COLORS.items()}
         self._build_form()
+        self._build_status()  # before the list: if the window is short, the list gives way, not the buttons below
         self._build_list()
-        self._build_status()
+        keep_on_desktop(self)
         # Jobs that touch the meeting list or Task Scheduler (both can be slow) run one after another in one
         # background thread. The window only draws what they report back, from its own thread.
         self._jobs: queue.Queue = queue.Queue()
@@ -216,7 +239,7 @@ class App(tk.Tk):
 
     def _build_status(self) -> None:
         bar = ttk.Frame(self, padding=(12, 4, 12, 12))
-        bar.pack(fill="x")
+        bar.pack(side="bottom", fill="x")
         self.status_var = tk.StringVar(value="")
         ttk.Label(bar, textvariable=self.status_var, font=("Segoe UI", 10, "bold")).pack(side="left")
         for text, action in (("Settings", self.open_settings), ("Check setup", self.check_setup),

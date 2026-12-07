@@ -37,12 +37,24 @@ _shell32.SHGetKnownFolderPath.argtypes = [
     ctypes.c_char_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)
 ]
 _ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+_u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_u32.MonitorFromWindow.restype = wintypes.HANDLE
+_u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+
+
+class _MonitorInfo(ctypes.Structure):  # MONITORINFO
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD)]
+
+
+_u32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MonitorInfo)]
 
 WAIT_OBJECT_0, WAIT_ABANDONED = 0x0, 0x80
 SYNCHRONIZE, EVENT_MODIFY_STATE = 0x00100000, 0x0002
 _MUTEX_NAME = "Local\\SmartRecord.Session"
 _STOP_EVENT_NAME = "Local\\SmartRecord.Stop"
 FOLDERID_VIDEOS = "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}"
+MONITOR_DEFAULTTONEAREST = 0x2  # the screen the window is on (most of it)
 
 
 class SessionLock:
@@ -103,6 +115,22 @@ def keep_awake(on: bool) -> None:
 
 def window_exists(class_name: str) -> bool:
     return bool(_u32.FindWindowW(class_name, None))
+
+
+def window_rect(hwnd: int) -> tuple[int, int, int, int]:
+    """Left, top, right and bottom of the whole window on the screen: the title bar and the borders included."""
+    rect = wintypes.RECT()
+    _u32.GetWindowRect(hwnd, ctypes.byref(rect))
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def work_area(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Left, top, right and bottom of the desktop on the screen the window is on: that screen without the taskbar."""
+    info = _MonitorInfo(cbSize=ctypes.sizeof(_MonitorInfo))
+    if not _u32.GetMonitorInfoW(_u32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ctypes.byref(info)):
+        return None
+    rect = info.rcWork
+    return rect.left, rect.top, rect.right, rect.bottom
 
 
 def videos_dir() -> Path:
