@@ -7,7 +7,7 @@ import sys
 import time
 from datetime import datetime
 
-from . import __version__, config, links, scheduler, winutil
+from . import __version__, alert, config, links, scheduler, winutil
 
 log = logging.getLogger("smartrecord")
 
@@ -84,6 +84,7 @@ def cmd_join(args, cfg) -> int:
         log.error("No scheduled meeting with id %s (was it removed?)", args.id)
         return 1
     log.info("Scheduled meeting '%s' starting", meeting.title)
+    alert.play()  # the beeps come before the session listens, so they are not recorded
     return Session(config.for_meeting(cfg, meeting), meeting.title, meeting.link).run()
 
 

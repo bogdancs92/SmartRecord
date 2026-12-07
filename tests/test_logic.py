@@ -282,7 +282,8 @@ class SilenceIntervalTests(unittest.TestCase):
 
         def started_with(command, args, meeting=None):
             with mock.patch("smartrecord.session.Session") as session, mock.patch.object(cli, "setup_logging"), \
-                    mock.patch.object(config, "find_meeting", return_value=meeting):
+                    mock.patch.object(config, "find_meeting", return_value=meeting), \
+                    mock.patch("smartrecord.alert.play"):  # tests do not play the beeps
                 command(SimpleNamespace(**args), dict(CFG))
             return session.call_args.args[0]["split_after_silence_minutes"]
 
