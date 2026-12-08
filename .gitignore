@@ -2,6 +2,9 @@
 __pycache__/
 logs/
 _dev/
+# the browser windows' temporary data (browser.py): deleted by each session, never kept
+browser/
+
 # personal data: meeting links contain passcodes
 meetings.json
 config.json

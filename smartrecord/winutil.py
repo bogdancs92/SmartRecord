@@ -1,6 +1,7 @@
 """Small Windows helpers: one-session-at-a-time lock, keep-awake, window lookup, folders, processes."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import subprocess
@@ -40,6 +41,15 @@ _ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
 _u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 _u32.MonitorFromWindow.restype = wintypes.HANDLE
 _u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_u32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+_u32.IsWindowVisible.argtypes = [wintypes.HWND]
+_u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                              wintypes.UINT]
+_u32.SetForegroundWindow.argtypes = [wintypes.HWND]
 
 
 class _MonitorInfo(ctypes.Structure):  # MONITORINFO
@@ -55,6 +65,9 @@ _MUTEX_NAME = "Local\\SmartRecord.Session"
 _STOP_EVENT_NAME = "Local\\SmartRecord.Stop"
 FOLDERID_VIDEOS = "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}"
 MONITOR_DEFAULTTONEAREST = 0x2  # the screen the window is on (most of it)
+WM_CLOSE = 0x0010
+HWND_TOPMOST, HWND_NOTOPMOST = wintypes.HWND(-1), wintypes.HWND(-2)
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
 
 
 class SessionLock:
@@ -115,6 +128,61 @@ def keep_awake(on: bool) -> None:
 
 def window_exists(class_name: str) -> bool:
     return bool(_u32.FindWindowW(class_name, None))
+
+
+def windows_of(pids: set[int]) -> list[int]:
+    """The visible windows of these processes, the biggest first (a browser shows its page in the biggest one)."""
+    found: list[int] = []
+
+    def collect(hwnd, _param) -> bool:
+        owner = wintypes.DWORD()
+        _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value in pids and _u32.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+
+    _u32.EnumWindows(_WNDENUMPROC(collect), 0)
+
+    def area(hwnd: int) -> int:
+        left, top, right, bottom = window_rect(hwnd)
+        return (right - left) * (bottom - top)
+
+    return sorted(found, key=area, reverse=True)
+
+
+def bring_to_front(pids: set[int]) -> bool:
+    """Puts the biggest window of these processes above the other windows. False while they have no window yet.
+
+    The window is raised above everything and then made a normal window again, so that Alt+Tab, the taskbar and the
+    other windows keep working afterwards. Windows may refuse to make it the active window when the user is busy in
+    another program; it is on top all the same."""
+    windows = windows_of(pids)
+    if not windows:
+        return False
+    hwnd = windows[0]
+    keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    _u32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, keep)
+    _u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, keep)
+    _u32.SetForegroundWindow(hwnd)
+    return True
+
+
+def close_program(pid: int, wait_seconds: float = 8.0) -> None:
+    """Closes a program SmartRecord started, with everything it started: first as the user would (a close request to
+    its windows, which lets a browser leave the meeting properly), by force if it is still there after `wait_seconds`.
+    Only this program's own processes are touched, never other programs of the same kind (the user's own Chrome)."""
+    try:
+        root = psutil.Process(pid)
+        family = [root, *root.children(recursive=True)]
+    except psutil.Error:
+        return  # already gone
+    for hwnd in windows_of({process.pid for process in family}):
+        _u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    _gone, alive = psutil.wait_procs(family, timeout=wait_seconds)
+    for process in alive:
+        with contextlib.suppress(psutil.Error):
+            process.kill()
+    psutil.wait_procs(alive, timeout=5)
 
 
 def window_rect(hwnd: int) -> tuple[int, int, int, int]:

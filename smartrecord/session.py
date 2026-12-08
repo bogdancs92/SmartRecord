@@ -4,8 +4,9 @@ Timeline:
   join -> wait until someone talks -> record -> silence for `split_after_silence_minutes`:
   save the file (cut after the last words) and end the session: nothing more is recorded or listened to.
   A file too short to keep (a chime, say) does not count: the session keeps waiting for real sound.
-  The session also ends when the meeting window closes (Zoom), after `leave_after_silence_minutes`
-  of silence, after `max_hours`, or when asked to stop (GUI button / `smartrecord stop`).
+  The session also ends when the meeting window closes (Zoom, or the browser window of browser.py), after
+  `leave_after_silence_minutes` of silence, after `max_hours`, or when asked to stop (GUI button / `smartrecord stop`).
+  A browser window opened for the meeting is always closed when the session ends: it is full screen, without buttons.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import config, links, tray, winutil
+from . import browser, config, links, tray, winutil
 from .recorder import Recording, find_ffmpeg
 from .winaudio import SessionMeter, device_name
 
@@ -29,6 +30,8 @@ TALK_MIN_POLLS = 5
 MIN_SOUND_SECONDS = 3.0  # a file with less sound than this (e.g. one notification chime) is deleted
 FALLBACK_TO_ANY_APP_AFTER = 120  # seconds without any sound session from the meeting app
 WINDOW_GONE_SECONDS = 60  # meeting window must stay closed this long (breakout rooms recreate it)
+BROWSER_START_SECONDS = 30  # a browser window that is gone this soon after it was opened did not start
+BROWSER_SHOWS_WITHIN = 60  # seconds a browser has to show its window before we stop trying to put it on top
 
 
 def _unique(path: Path) -> Path:
@@ -66,6 +69,7 @@ class Session:
         self.apps = {a.lower() for a in apps} if apps else None
         self.saved: list[Path] = []
         self.icon = tray.NO_ICON  # the notification-area icon, shown by run()
+        self.window: browser.BrowserWindow | None = None  # the browser window opened for the meeting, if any
 
     # -- status shown by the GUI and by the icon in the notification area ----
     def _status(self, state: str, **extra) -> None:
@@ -78,6 +82,25 @@ class Session:
         except OSError:
             pass
 
+    # -- the meeting's own browser window (browser.py) ------------------------------------------------
+    def _open(self, target) -> None:
+        """Opens the meeting: in the browser window chosen in the settings, or the way Windows opens its link."""
+        if target.browser:
+            try:
+                self.window = browser.open_window(target.browser, target.uri)
+                log.info("Opened in %s, full screen", browser.LABELS[target.browser])
+                return
+            except (browser.BrowserError, OSError) as exc:
+                log.warning("Could not open %s (%s): opening the link the usual way instead",
+                            browser.LABELS[target.browser], exc)
+        winutil.open_uri(target.uri)
+
+    def _close_window(self) -> None:
+        window, self.window = self.window, None
+        if window is not None:
+            log.info("Closing the browser window")
+            window.close()
+
     def run(self) -> int:
         lock = winutil.SessionLock()
         if not lock.acquire(timeout_seconds=180):
@@ -88,6 +111,7 @@ class Session:
             self.icon = tray.start(self.title, bool(self.cfg.get("tray_icon", True)))
             return self._run(lock)
         finally:
+            self._close_window()  # whatever went wrong: a full-screen window has no buttons to close it with
             self.icon.close()
             winutil.keep_awake(False)
             self._status("finished", files=[str(p) for p in self.saved])
@@ -109,7 +133,7 @@ class Session:
                 winutil.close_apps(target.close_apps)
                 time.sleep(3)
             log.info("Opening the meeting (%s): %s", target.platform, links.redact(target.uri))
-            winutil.open_uri(target.uri)
+            self._open(target)
             if apps is None:
                 apps = target.apps
             window_class = target.meeting_window_class
@@ -132,6 +156,7 @@ class Session:
         loud = collections.deque()
         apps_heard_from = False
         window_seen, window_missing_since, next_window_check = False, None, 0.0
+        on_top, next_on_top = self.window is None, 0.0  # a browser window is put on top once it has appeared
         video_warned, part_sound = False, 0.0  # part_sound: seconds with sound in the current file
         reason, meeting_ended, silence_ended = None, False, False
         self._status("waiting")
@@ -154,6 +179,13 @@ class Session:
                     loud.popleft()
                 talking = len(loud) >= TALK_MIN_POLLS
 
+                if not on_top and now >= next_on_top:
+                    next_on_top = now + 1
+                    on_top = self.window.bring_to_front()
+                    if not on_top and now - started > BROWSER_SHOWS_WITHIN:
+                        log.warning("The browser window did not appear: the recording shows what is on the screen")
+                        on_top = True  # stop trying
+
                 # --- is it over? ---------------------------------------------------
                 if lock.stop_requested():
                     reason = "stop requested"
@@ -173,6 +205,12 @@ class Session:
                         window_missing_since = window_missing_since or now
                         if now - window_missing_since > WINDOW_GONE_SECONDS:
                             reason, meeting_ended = "the meeting window closed (meeting ended)", True
+                elif self.window is not None and not self.window.running():
+                    if now - started < BROWSER_START_SECONDS:
+                        reason = "the browser window closed right after it opened (it could not start?)"
+                    else:
+                        reason = "the browser window was closed (meeting ended)"
+                    meeting_ended = True
                 if reason:
                     break
 
@@ -213,6 +251,7 @@ class Session:
                 manual_stop or meeting_ended or silence_ended):
             log.info("Leaving the meeting (closing %s)", ", ".join(target.close_apps))
             winutil.close_apps(target.close_apps)
+        self._close_window()  # always, also after a manual stop: a full-screen window has no buttons to leave with
         if not self.saved:
             log.info("No recording was made.")
         return 0 if self.saved else 1

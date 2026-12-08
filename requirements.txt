@@ -3,3 +3,4 @@ comtypes==1.5.0
 pycaw==20260927
 psutil==7.2.2
 imageio-ffmpeg==0.8.2
+pywebview==6.2.1  # SmartRecord's own browser window (meeting_browser = inapp); needs the Microsoft WebView2 runtime

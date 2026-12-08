@@ -6,6 +6,7 @@ import logging
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 from . import __version__, alert, config, links, scheduler, winutil
 
@@ -134,6 +135,19 @@ def cmd_record(args, cfg) -> int:
     return Session(cfg, title, args.link, set(args.app) if args.app else None).run()
 
 
+def cmd_browse(args, cfg) -> int:
+    """SmartRecord's own browser window: a recording session starts this as a program of its own."""
+    from . import browser
+
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)  # nobody sees this program's console: what goes wrong is kept
+    logging.getLogger().addHandler(logging.FileHandler(config.LOG_DIR / "browser.log", "w", encoding="utf-8"))
+    try:
+        return browser.run_inapp(args.url, Path(args.profile) if args.profile else None)
+    except Exception as exc:  # noqa: BLE001 - say what it was, and leave the window's exit code to say it failed
+        log.exception("SmartRecord's own browser stopped: %s", exc)
+        return 1
+
+
 def cmd_stop(args, cfg) -> int:
     if winutil.request_stop():
         print("Asked the running session to stop; it is finishing the file.")
@@ -200,7 +214,7 @@ def cmd_gui(args, cfg) -> int:
 COMMANDS = {
     "gui": cmd_gui, "add": cmd_add, "list": cmd_list, "remove": cmd_remove, "assign": cmd_assign,
     "refresh": cmd_refresh, "join": cmd_join, "record": cmd_record, "stop": cmd_stop, "meter": cmd_meter,
-    "doctor": cmd_doctor, "sync": cmd_sync, "unschedule": cmd_unschedule,
+    "doctor": cmd_doctor, "sync": cmd_sync, "unschedule": cmd_unschedule, "browse": cmd_browse,
 }
 
 
@@ -245,6 +259,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--silence", type=silence_option, metavar="MINUTES",
                    help="stop recording after this many minutes without sound (default: the setting in config.json)")
     command("stop", "stop the running recording session (stays in the meeting)")
+    p = command("browse", "open a link in SmartRecord's own full-screen browser window (meeting_browser=inapp)")
+    p.add_argument("url")
+    p.add_argument("--profile", metavar="FOLDER", help="where the window keeps its temporary data (deleted at the end)")
     p = command("meter", "show live sound levels per app, to check or tune sound_threshold")
     p.add_argument("--seconds", type=float, default=30)
     command("doctor", "check the setup")

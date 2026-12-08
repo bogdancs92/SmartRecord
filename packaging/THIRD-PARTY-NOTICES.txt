@@ -19,7 +19,19 @@ Tcl/Tk 8.6 (the window)             Tcl/Tk license (BSD style)           https:/
 comtypes                            MIT license                          https://github.com/enthought/comtypes
 pycaw                               MIT license                          https://github.com/AndreMiras/pycaw
 psutil                              BSD 3-Clause license                 https://github.com/giampaolo/psutil
+pywebview (SmartRecord's browser)   BSD 3-Clause license                 https://github.com/r0x0r/pywebview
+pythonnet                           MIT license                          https://github.com/pythonnet/pythonnet
+clr_loader                          MIT license                          https://github.com/pythonnet/clr-loader
+cffi                                MIT-0 license                        https://cffi.readthedocs.io/
+pycparser                           BSD 3-Clause license                 https://github.com/eliben/pycparser
+bottle                              MIT license                          https://github.com/bottlepy/bottle
+proxy_tools                         MIT license                          http://github.com/jtushman/proxy_tools
+typing_extensions                   Python Software Foundation License   https://github.com/python/typing_extensions
+Microsoft.Web.WebView2 libraries    Microsoft's terms for the WebView2   https://www.nuget.org/packages/Microsoft.Web.WebView2
+                                    SDK (shipped inside pywebview)
 OpenSSL 3, libffi, zlib, bzip2, xz  their own permissive licenses (bundled with Python)
 Microsoft Visual C++ runtime        Microsoft redistributable terms
+Microsoft Edge WebView2 runtime     NOT shipped: SmartRecord's own browser uses the copy that Windows has
+                                    (installed with Microsoft Edge); Google Chrome is not shipped either
 PyInstaller (packaging, bootloader) GPL 2 with an exception that allows distributing programs
                                     built with it under any license    https://pyinstaller.org/

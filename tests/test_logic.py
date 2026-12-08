@@ -302,8 +302,10 @@ class SilenceEndsSessionTests(unittest.TestCase):
     """"Stop after N minutes without sound": the file is saved and the session ends, without waiting for sound."""
 
     @staticmethod
-    def run_session(segments, minutes=1.0, target=None):
-        """Runs a whole session on a fake clock. `segments` lists (seconds, sound level) in order, then silence."""
+    def run_session(segments, minutes=1.0, target=None, open_window=None, settings=None):
+        """Runs a whole session on a fake clock. `segments` lists (seconds, sound level) in order, then silence.
+        `open_window` replaces browser.open_window, for a meeting that opens in a browser window of its own.
+        `settings` are added to the session's settings (config.json)."""
         from types import SimpleNamespace
 
         from smartrecord import session as session_module
@@ -318,8 +320,11 @@ class SilenceEndsSessionTests(unittest.TestCase):
                 start += seconds
             return 0.0
 
+        listened_to = []  # the apps the session asked the meter about (None = any app)
+
         class FakeMeter:
             def level(self, apps):  # (peak, device index, whether the app was found)
+                listened_to.append(apps)
                 return level_at(clock.now), 0, True
 
             def device_id(self, index):
@@ -346,9 +351,11 @@ class SilenceEndsSessionTests(unittest.TestCase):
             clock.now += seconds
 
         fake_time = SimpleNamespace(monotonic=lambda: clock.now, time=lambda: 1e6 + clock.now, sleep=sleep)
-        cfg = {**CFG, "split_after_silence_minutes": minutes, "max_hours": 1, "leave_meeting_when_done": True}
-        close_apps = mock.Mock()
+        cfg = {**CFG, "split_after_silence_minutes": minutes, "max_hours": 1, "leave_meeting_when_done": True,
+               **(settings or {})}
+        close_apps, open_uri, open_window = mock.Mock(), mock.Mock(), open_window or mock.Mock()
         with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(session_module.browser, "open_window", open_window), \
                 mock.patch.object(session_module, "time", fake_time), \
                 mock.patch.object(session_module, "SessionMeter", FakeMeter), \
                 mock.patch.object(session_module, "Recording", FakeRecording), \
@@ -356,7 +363,7 @@ class SilenceEndsSessionTests(unittest.TestCase):
                 mock.patch.object(config, "recordings_dir", return_value=Path(folder)), \
                 mock.patch.object(session_module.Session, "_status"), \
                 mock.patch.object(session_module.links, "resolve", return_value=target), \
-                mock.patch.object(session_module.winutil, "open_uri"), \
+                mock.patch.object(session_module.winutil, "open_uri", open_uri), \
                 mock.patch.object(session_module.winutil, "window_exists", return_value=False), \
                 mock.patch.object(session_module.winutil, "close_apps", close_apps):
             session = session_module.Session(cfg, "Sync", "https://zoom.us/j/123456789" if target else None)
@@ -364,14 +371,16 @@ class SilenceEndsSessionTests(unittest.TestCase):
             lock.stop_requested.return_value = False
             code = session._run(lock)
         return SimpleNamespace(code=code, recordings=recordings, saved=session.saved, ended_at=clock.now,
-                               close_apps=close_apps)
+                               close_apps=close_apps, open_uri=open_uri, open_window=open_window,
+                               listened_to=listened_to)
 
     @staticmethod
     def zoom():
         from types import SimpleNamespace
 
         return SimpleNamespace(note="", platform="zoom", uri="zoommtg://zoom.us/join?confno=123456789",
-                               apps={"zoom.exe"}, close_apps=["zoom.exe"], meeting_window_class="ZPContentViewWndClass")
+                               apps={"zoom.exe"}, close_apps=["zoom.exe"], meeting_window_class="ZPContentViewWndClass",
+                               browser="")
 
     def test_the_session_ends_when_the_silence_limit_passes(self):
         # 10 s of talk, one minute of silence, then talk again: that talk is not recorded
@@ -399,6 +408,69 @@ class SilenceEndsSessionTests(unittest.TestCase):
         result = self.run_session([(1, 0.5)], target=self.zoom())  # only a chime: nothing is kept
         self.assertEqual(result.code, 1)
         result.close_apps.assert_called_once_with(["zoom.exe"])
+
+    def test_a_session_without_a_link_opens_nothing_and_listens_to_every_app(self):
+        # "Join & record now" with no link: the conference is already open, in the user's own browser or app
+        for setting in ("default", "chrome", "inapp"):
+            with self.subTest(meeting_browser=setting):
+                result = self.run_session([(10, 0.5), (70, 0.0)], settings={"meeting_browser": setting})
+                self.assertEqual(result.code, 0)  # recorded and saved
+                self.assertEqual(len(result.saved), 1)
+                result.open_uri.assert_not_called()
+                result.open_window.assert_not_called()
+                self.assertEqual(set(result.listened_to), {None})  # every app, not those of a browser setting
+
+
+class JoinAndRecordNowTests(unittest.TestCase):
+    """The "Join & record now" button; with the Link field empty it records the conference that is already open."""
+
+    @staticmethod
+    def press(link, title="", silence=5.0):
+        """Presses the button with these form values; returns what it started and what it showed."""
+        from types import SimpleNamespace
+
+        from smartrecord import gui
+
+        window = SimpleNamespace(
+            link_var=mock.Mock(**{"get.return_value": f"  {link}  "}),  # spaces around the link are not part of it
+            title_var=mock.Mock(**{"get.return_value": title}), _silence_minutes=lambda: silence,
+            _warn_about=mock.Mock(), status_var=mock.Mock(), iconify=mock.Mock())
+        with mock.patch.object(gui, "launch") as launch, mock.patch.object(gui.messagebox, "showwarning") as warned:
+            gui.App.record_link_now(window)
+        return SimpleNamespace(launch=launch, warned=warned, window=window)
+
+    def test_a_link_is_joined_and_recorded(self):
+        result = self.press("https://zoom.us/j/123456789", "Weekly")
+        result.launch.assert_called_once_with("record", "https://zoom.us/j/123456789", "--title", "Weekly",
+                                              "--silence", "5")
+        result.window._warn_about.assert_called_once_with("https://zoom.us/j/123456789")
+        result.window.iconify.assert_not_called()  # the meeting opens in front of this window by itself
+
+    def test_a_link_without_a_title_is_called_meeting(self):
+        self.assertEqual(self.press("https://zoom.us/j/123456789").launch.call_args.args[3], "Meeting")
+
+    def test_without_a_link_the_open_conference_is_recorded(self):
+        result = self.press("", silence=2.5)
+        result.launch.assert_called_once_with("record", "--title", "Recording", "--silence", "2.5")
+        result.warned.assert_not_called()  # nothing asks for a link or blocks
+        result.window._warn_about.assert_not_called()  # there is no link to check
+        result.window.iconify.assert_called_once_with()  # out of the way: the video shows the screen
+
+    def test_without_a_link_the_title_typed_is_kept(self):
+        self.assertEqual(self.press("", "Board call").launch.call_args.args[2], "Board call")
+
+    def test_a_wrong_stop_value_still_starts_nothing(self):
+        result = self.press("", silence=None)  # _silence_minutes already told the user what is wrong
+        result.launch.assert_not_called()
+        result.window.iconify.assert_not_called()
+
+    def test_the_command_started_is_one_the_program_understands(self):
+        from smartrecord import cli
+
+        for link in ("", "https://zoom.us/j/123456789"):
+            parsed = cli.build_parser().parse_args(list(self.press(link, "x").launch.call_args.args))
+            self.assertEqual((parsed.command, parsed.link, parsed.title, parsed.silence),
+                             ("record", link or None, "x", 5.0))
 
 
 class FakeIcon:

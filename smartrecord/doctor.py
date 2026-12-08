@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 
-from . import __version__, config, links, scheduler
+from . import __version__, browser, config, links, scheduler
 from .recorder import find_ffmpeg
 
 OK, WARN, FAIL, INFO = "OK", "WARN", "FAIL", "INFO"
@@ -64,9 +64,32 @@ def run_checks(cfg: dict) -> list[tuple[str, str, str]]:
     except Exception as exc:  # noqa: BLE001
         add(FAIL, "Sound capture", str(exc))
 
+    chosen = browser.mode(cfg)
+    if chosen == browser.CHROME:
+        chrome = browser.find_chrome()
+        if chrome:
+            add(OK, "Meeting browser", f"Google Chrome as a new user (not signed in), full screen: {chrome}")
+        else:
+            add(WARN, "Meeting browser", "Google Chrome was not found, so meetings open the usual way. Install Chrome, "
+                "or choose another browser in Settings.")
+    elif chosen == browser.INAPP:
+        problem = browser.inapp_problem()
+        if problem:
+            add(WARN, "Meeting browser", f"SmartRecord's own browser cannot be used: {problem}. Meetings open the "
+                "usual way until then.")
+        else:
+            add(OK, "Meeting browser",
+                f"SmartRecord's own browser, full screen (WebView2 {browser.webview2_version()})")
+    else:
+        add(INFO, "Meeting browser", "as before: Zoom and Teams links open in their app, other links in your usual "
+            "browser (Settings can choose Google Chrome or SmartRecord's own browser instead)")
+
     if links.protocol_registered("zoommtg"):
-        add(OK, "Zoom desktop app", "installed (Zoom links join automatically)")
+        joins = " (Zoom links join automatically)" if chosen == browser.DEFAULT else ""
+        add(OK, "Zoom desktop app", "installed" + joins)
         add(INFO, "Zoom settings", ZOOM_SETTINGS)
+    elif chosen != browser.DEFAULT:
+        add(INFO, "Zoom desktop app", "not installed, and not needed: Zoom links open in the browser window")
     else:
         add(WARN, "Zoom desktop app",
             "not installed: Zoom links would open in the browser and need clicks. Install Zoom "

@@ -16,7 +16,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from . import __version__, config, links, scheduler, winutil
+from . import __version__, browser, config, links, scheduler, winutil
 
 log = logging.getLogger(__name__)
 REPEAT_KEYS = {label: key for key, label in scheduler.REPEATS.items()}
@@ -25,6 +25,17 @@ ERRORS = (ValueError, scheduler.SchedulerError, config.ListError)  # shown to th
 CHECK_EVERY_MS = 60_000  # the window looks at the meeting list every minute
 # The dot in front of each meeting: has the computer it is assigned to got it?
 DOT_COLORS = {"received": "#2e9e4f", "waiting": "#f08c00", "done": "#a0a4a8", "unknown": "#a0a4a8"}
+# How a meeting is opened (setting "meeting_browser"): the value, what the user reads, and what it means.
+BROWSER_CHOICES = (
+    (browser.DEFAULT, "As before",
+     "Zoom and Teams links open in their app, other links in your usual browser."),
+    (browser.CHROME, "Google Chrome, as a new user who is not signed in",
+     "A new empty Chrome profile (deleted afterwards), full screen with no bars. A Zoom link opens in Zoom's web "
+     "page. Joining may need a click: your name, then Join."),
+    (browser.INAPP, "SmartRecord's own browser",
+     "A browser window inside SmartRecord (it uses the Microsoft Edge engine), not signed in, full screen with no "
+     "bars. Nothing else to install. Joining may need a click: your name, then Join."),
+)
 
 
 def launch(*args: str) -> None:
@@ -431,12 +442,19 @@ class App(tk.Tk):
         self._warn_about(meeting.link)
 
     def record_link_now(self) -> None:
-        values = self._link_and_title()
-        silence = self._silence_minutes() if values else None
-        if values and silence is not None:
-            self._warn_about(values[0])
-            launch("record", values[0], "--title", values[1], "--silence", f"{silence:g}")
-            self.status_var.set("● Starting...")
+        """Joins the link and records it. Without a link the conference is already open (in your own browser or app):
+        nothing is opened, whatever "Open meetings with" says, and the sound of any app starts the recording."""
+        link, title = self.link_var.get().strip(), self.title_var.get().strip()
+        silence = self._silence_minutes()
+        if silence is None:
+            return
+        if link:
+            self._warn_about(link)
+        launch("record", *([link] if link else []), "--title", title or ("Meeting" if link else "Recording"),
+               "--silence", f"{silence:g}")
+        self.status_var.set("● Starting...")
+        if not link:
+            self.iconify()  # the video shows the screen: this window must not hide the conference
 
     def record_selected_now(self) -> None:
         meeting = self._selected()
@@ -487,7 +505,9 @@ class App(tk.Tk):
         self.check_list()
 
     def stop_session(self) -> None:
-        if messagebox.askyesno("SmartRecord", "Stop the recording now? (You stay in the meeting.)", parent=self):
+        closes = browser.mode(self.cfg) != browser.DEFAULT  # a browser window of SmartRecord closes with the session
+        after = "(The browser window closes.)" if closes else "(You stay in the meeting.)"
+        if messagebox.askyesno("SmartRecord", f"Stop the recording now? {after}", parent=self):
             winutil.request_stop()
             self.status_var.set("● Stopping, saving the file...")
 
@@ -544,7 +564,7 @@ class App(tk.Tk):
 
 
 class SettingsWindow(tk.Toplevel):
-    """Which file holds the meeting list: one file every computer can reach, or this PC only."""
+    """Which file holds the meeting list (one file every computer can reach, or this PC only), and how meetings open."""
 
     def __init__(self, app: App) -> None:
         super().__init__(app)
@@ -577,11 +597,34 @@ class SettingsWindow(tk.Toplevel):
             row=2, column=0, columnspan=2, sticky="w", pady=(12, 0))
         ttk.Label(box, text=f"This computer's name in the list: {config.computer_name()}").grid(
             row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        self.browser = tk.StringVar(value=browser.mode(app.cfg))
+        choices = ttk.LabelFrame(self, text=" Open meetings with ", padding=10)
+        choices.pack(fill="x", padx=12, pady=6)
+        for value, label, detail in BROWSER_CHOICES:
+            ttk.Radiobutton(choices, text=label, value=value, variable=self.browser).pack(anchor="w")
+            ttk.Label(choices, text=detail, foreground="gray", wraplength=self.app.px(600), justify="left").pack(
+                anchor="w", padx=(self.app.px(24), 0), pady=(0, 6))
+        unusable = self._unusable_here()
+        if unusable:
+            ttk.Label(choices, text=unusable, foreground="#b45f06", wraplength=self.app.px(620),
+                      justify="left").pack(anchor="w")
         footer = ttk.Frame(self, padding=(12, 0, 12, 12))
         footer.pack(fill="x")
         ttk.Button(footer, text="Other settings (config.json)", command=app.open_config_file).pack(side="left")
         ttk.Button(footer, text="Save", command=self.save).pack(side="right")
         ttk.Button(footer, text="Cancel", command=self.destroy).pack(side="right", padx=6)
+
+    @staticmethod
+    def _unusable_here() -> str:
+        """What cannot be used on this PC among the browsers above ("" = all can)."""
+        notes = []
+        if not browser.find_chrome():
+            notes.append("Google Chrome was not found on this PC.")
+        problem = browser.inapp_problem()
+        if problem:
+            notes.append(f"SmartRecord's own browser cannot be used here: {problem}.")
+        return "\n".join(notes)
 
     def choose_file(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -593,7 +636,7 @@ class SettingsWindow(tk.Toplevel):
     def save(self) -> None:
         text = self.file.get().strip().strip('"').strip()
         cfg = config.load_config()
-        new_cfg = {**cfg, "meeting_file": text}
+        new_cfg = {**cfg, "meeting_file": text, "meeting_browser": self.browser.get()}
         try:
             is_folder = config.list_file(new_cfg).is_dir()
         except OSError:
@@ -623,6 +666,9 @@ class SettingsWindow(tk.Toplevel):
             messagebox.showinfo("SmartRecord",
                                 f"{copied} meeting(s) were copied to the new file:\n{config.list_file(new_cfg)}",
                                 parent=self)
+        problem = browser.choose(new_cfg)[1]  # the browser chosen cannot be used on this PC: say so now, not at 14:00
+        if problem:
+            messagebox.showwarning("SmartRecord", problem, parent=self)
         if self.winfo_exists():
             self.destroy()
 

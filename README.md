@@ -8,9 +8,11 @@ automatically) and the Windows sound system.
 
 1. **Windows Task Scheduler** starts SmartRecord 2 minutes before the meeting, even if SmartRecord
    is closed, and wakes the PC from sleep if needed.
-2. It **opens the link**. Zoom links go straight into the Zoom desktop app (no browser prompt).
-3. It **listens to Zoom's sound only**, not to other apps, through Windows' per-app volume meter.
-   As soon as someone talks, it starts recording.
+2. It **opens the link**. Zoom links go straight into the Zoom desktop app (no browser prompt). Or, if you
+   choose so in **Settings**, in a **full-screen browser** with no bars: Google Chrome as a new user who is not
+   signed in, or SmartRecord's own browser (see [Open meetings in a full-screen browser](#open-meetings-in-a-full-screen-browser)).
+3. It **listens to the meeting's sound only** (Zoom, or the browser window), not to other apps, through Windows'
+   per-app volume meter. As soon as someone talks, it starts recording.
 4. It records the **whole screen** and the **computer's sound** into an MP4 file in
    `Videos\SmartRecord`, named like `2026-12-08 14-00 Weekly sync.mp4`.
 5. After **5 minutes of silence** (a break), it saves the file, cuts the silent end, and **stops**. It does
@@ -43,7 +45,9 @@ doing; **double-click** it to open the SmartRecord window, where *Stop recording
    environment, installs the dependencies and checks everything; already done on this PC), then use
    `SmartRecord.bat`. Everything below applies to both.
 2. Install the **Zoom desktop app** (Zoom Workplace, https://zoom.us/download) and sign in.
-   Without it, Zoom links open in the browser and need a click.
+   Without it, Zoom links open in the browser and need a click. If you would rather record meetings in a
+   browser, skip this step and the Zoom settings below: choose **Google Chrome** or **SmartRecord's own browser**
+   in **Settings** (see [Open meetings in a full-screen browser](#open-meetings-in-a-full-screen-browser)).
 3. In **Zoom > Settings**, set these once. They are what makes joining fully automatic:
    - Audio: tick **"Automatically join audio by computer when joining a meeting"**. This one is
      essential: without it Zoom plays no sound, so nothing gets recorded.
@@ -78,15 +82,20 @@ Open **SmartRecord** from the Start menu (from the source code: double-click **`
   the general value (5, the `split_after_silence_minutes` setting) and applies to the recording or meeting you
   start or schedule with the form; the list shows it per meeting. Use a short value (1-2) for a video, and a
   value longer than the longest pause for a meeting. From 0.5 to 180 minutes.
-- **Join & record now**: joins the pasted link immediately.
+- **Join & record now**: joins the pasted link immediately. With the **Link** field empty it records the
+  conference you are already in, in your own browser or app: SmartRecord opens nothing (whatever "Open meetings
+  with" says in the settings), puts its window in the taskbar so that it does not hide the conference, and starts
+  recording at the first sound from any app. The title defaults to "Recording".
 - **Record selected now (this PC)**: joins the selected meeting immediately, on this computer.
-- **Stop recording**: saves the file and stops. You stay in the meeting.
+- **Stop recording**: saves the file and stops. You stay in the meeting (a browser window that SmartRecord
+  opened closes, see [Open meetings in a full-screen browser](#open-meetings-in-a-full-screen-browser)).
 - **Icon next to the clock**: shown during a session, whether Task Scheduler or you started it. A red dot
   means recording, an amber ring means waiting for sound (or saving the file). Hover for the details,
   double-click to open this window and press *Stop recording*. Windows may put a new icon behind the **^**
   arrow: drag it next to the clock once and it stays there. `"tray_icon": false` in `config.json` switches it off.
 - **Recordings / Logs**: open the recordings folder and the log files.
-- **Settings**: chooses the file that holds the meeting list (see below); *Other settings* opens `config.json`.
+- **Settings**: chooses the file that holds the meeting list (see below) and **how meetings open** (as before,
+  in Google Chrome, or in SmartRecord's own browser); *Other settings* opens `config.json`.
 - **Selected meeting is recorded by ... Change**: gives the selected meeting to another computer. **Remove
   selected** deletes it from the list for every computer. **Refresh** looks at the list now (it is also looked at
   every minute).
@@ -106,6 +115,8 @@ SmartRecord remove weekly-sync-3f2a1b
 SmartRecord add "https://zoom.us/j/..." --at "2026-12-08 14:00" --title "Long talk" --silence 10
 SmartRecord record "https://zoom.us/j/..." --title "Ad-hoc call"
 SmartRecord record "https://www.youtube.com/watch?v=..." --title "Video" --silence 1
+SmartRecord record "https://zoom.us/j/..." --title "In Chrome" --set meeting_browser=chrome
+SmartRecord browse "https://example.com"
 SmartRecord record --app zoom.exe
 SmartRecord stop
 SmartRecord meter
@@ -115,9 +126,43 @@ SmartRecord doctor
 `list` shows the meeting list, the computer that records each meeting, and whether it has it yet (`[green]` or
 `[orange]`); `assign` chooses another computer for a meeting; `refresh` does what the window does every minute
 (schedules what is assigned to this computer); `remove` deletes a meeting for every computer. `record <link>` joins and records now. `record --app zoom.exe` (no link) records the meeting you
-are already in. `meter` shows the live sound level of each app. Dates also accept
+are already in. `browse <link>` opens a link in SmartRecord's own full-screen browser window, to see how it looks
+(Alt+F4 closes it). `meter` shows the live sound level of each app. Dates also accept
 `08/12/2026 14:00` (day first) or just `14:00` (today, or tomorrow if already past). Any setting
 can be changed for one run with `--set key=value`. Put links in quotes: they contain `&`.
+
+## Open meetings in a full-screen browser
+
+**Settings > Open meetings with** (or `meeting_browser` in `config.json`) chooses how SmartRecord opens a meeting
+link. It applies to every meeting on this PC.
+
+| Choice | `meeting_browser` | What happens |
+|---|---|---|
+| **As before** (default) | `default` | Zoom and Teams links open in their desktop app, other links in your usual browser. |
+| **Google Chrome, as a new user who is not signed in** | `chrome` | Chrome starts with a brand-new empty profile of its own (so: not signed in to anything, nothing saved), in *kiosk* mode: full screen with **no tabs, address bar or title bar**. Your own Chrome and its windows are not touched. |
+| **SmartRecord's own browser** | `inapp` | A browser window inside SmartRecord (the Microsoft Edge engine, WebView2), not signed in, full screen with no bars. Nothing else to install on the PC (see the requirements below). |
+
+In both browser choices:
+
+- The recording shows **only the meeting page**: the window covers the whole screen, taskbar included, and is put on
+  top when it opens. SmartRecord listens to that window's sound only (`chrome.exe`, or `msedgewebview2.exe`).
+- A **Zoom link opens Zoom's web client directly** (`https://zoom.us/wc/join/<number>?pwd=...`), not the page that
+  asks to open the Zoom app, so the Zoom desktop app is not needed. Your `display_name` is passed along. Other links
+  (Meet, Teams, Webex...) open as they are.
+- **Joining may still need a click** (your name, *Join*, a captcha, the meeting's own sound prompt): SmartRecord cannot
+  press buttons in a web page for you. SmartRecord does not grant the page your camera or microphone either (it
+  records what the meeting plays, not what you say).
+- The window is **closed when the session ends**, whatever the reason (also after *Stop recording* and after the
+  silence limit): a full-screen window has no buttons to leave the meeting with. Its data is deleted with it. If the
+  window is closed by hand (**Alt+F4**) during a meeting, the session ends and the recording is saved.
+- If the chosen browser **cannot be used** on the PC (Chrome not installed, WebView2 missing), SmartRecord says so in
+  Settings, in *Check setup* and in the session's log, and opens the meeting the usual way instead, so a recording
+  still happens.
+
+Requirements: *Google Chrome* must be installed (any normal install). *SmartRecord's own browser* needs the
+**Microsoft WebView2 runtime**, which comes with Windows 11 and with an up-to-date Windows 10 (it is installed with
+Microsoft Edge); the installer and `setup.bat` include everything else. Both are tried out with a link of your choice:
+`SmartRecord record "<link>" --silence 1 --set meeting_browser=chrome` (or `inapp`).
 
 ## Several computers: the shared meeting list
 
@@ -157,6 +202,7 @@ file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
 | `meeting_file` | `""` = list kept on this PC (`meeting-list.json`) | The meeting list file, which every computer can reach (choose it with **Settings** in the window) |
 | `recordings_dir` | `""` = `Videos\SmartRecord` | Where files are saved |
 | `display_name` | `""` | Name shown in Zoom if you are not signed in |
+| `meeting_browser` | `default` | How meetings open: `default` (as Windows opens the link), `chrome` (Google Chrome, new empty profile, full screen) or `inapp` (SmartRecord's own browser, full screen). Choose it in **Settings**. See [Open meetings in a full-screen browser](#open-meetings-in-a-full-screen-browser) |
 | `join_early_minutes` | `2` | How early to join (click *Repair schedule* after changing) |
 | `sound_threshold` | `0.01` | Level (0-1) that counts as talking; check with `SmartRecord meter` |
 | `wait_for_sound_minutes` | `30` | Give up if nobody talks this long after joining |
@@ -203,6 +249,11 @@ file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
   app" after 2 minutes.
 - **Zoom asks for a name, passcode or "Join audio"**: see Setup steps 3 and 4. Passcodes must be in the
   link (`?pwd=...`).
+- **The browser window does not open, or the meeting opens the usual way**: look at the newest log in `logs\`; it
+  says which browser could not be used and why. Chrome must be installed; SmartRecord's own browser needs the
+  WebView2 runtime. If its window opens and closes at once, `logs\browser.log` has the reason.
+- **A full-screen browser window is in the way** (a session that was stopped by force can leave one): press
+  **Alt+F4**. The next session closes a window of this kind that it finds left open.
 - **Meeting not ending**: it ends after `leave_after_silence_minutes` anyway. Zoom's window
   detection may need a new `zoom_meeting_window_class` after a big Zoom update.
 - **No icon next to the clock while recording**: Windows hides new icons behind the **^** arrow. Click the
@@ -243,7 +294,8 @@ meeting-list.json    the meeting list when no shared file is set (not in git); w
 logs\                one log per session
 smartrecord\         the program (Python): session.py (logic), recorder.py (ffmpeg),
                      winaudio.py (Windows sound), scheduler.py (Task Scheduler, meeting list), tray.py (icon next
-                     to the clock), gui.py, cli.py
+                     to the clock), browser.py (full-screen browser windows), gui.py, cli.py
+browser\             temporary data of a browser window, deleted at the end of each session (not in git)
 packaging\           PyInstaller recipe, Inno Setup script, icon generator, notices (used by build.bat)
 tests\               unit tests: .venv\Scripts\python -m unittest discover -s tests -t .
 ```

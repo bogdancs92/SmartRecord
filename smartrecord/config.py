@@ -53,6 +53,7 @@ DEFAULT_CONFIG: dict = {
     "meeting_file": "",  # the meeting list file, shared by the computers; "" = a list kept on this PC
     "recordings_dir": "",
     "display_name": "",
+    "meeting_browser": "default",  # how meetings open: "default" (as Windows opens the link), "chrome" or "inapp"
     "join_early_minutes": 2,
     "sound_threshold": 0.01,
     "wait_for_sound_minutes": 30,
