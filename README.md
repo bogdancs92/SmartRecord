@@ -224,6 +224,7 @@ file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
 | `max_hours` | `8` | Safety limit for one session |
 | `tray_icon` | `true` | Show the icon next to the clock during a session (double-click opens the window) |
 | `leave_meeting_when_done` | `true` | Close Zoom at the end (not when you press Stop) |
+| `when_done.json` (not in config.json) | `nothing` | What the computer does once a recording is saved: the choice of the SmartRecord window's box (`shut down`, `hibernate`, `sleep` or `nothing`). It is kept in this file in the data folder, and cleared once a recording has been saved with it |
 | `video_fps` | `15` | Frames per second of the screen recording |
 | `video_codec_args` | x264 veryfast, CRF 28 | ffmpeg video options (lower CRF = better quality, bigger files) |
 | `audio_bitrate` | `160k` | AAC sound quality |

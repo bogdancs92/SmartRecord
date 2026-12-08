@@ -121,6 +121,7 @@ class Session:
             self._status("finished", files=[str(p) for p in self.saved])
             self.report.stop()  # before the lock is released: the next session writes its own line after this one's end
             lock.release()
+            self._power_off_when_done()  # after the lock: the next session may start at once
 
     def _run(self, lock: winutil.SessionLock) -> int:
         cfg = self.cfg
@@ -260,6 +261,22 @@ class Session:
         if not self.saved:
             log.info("No recording was made.")
         return 0 if self.saved else 1
+
+    def _power_off_when_done(self) -> None:
+        """Once a recording is saved: does what the window's box says (config.WHEN_DONE_FILE). The choice is for one
+        recording: it is cleared first, so that it is never done twice. If it cannot be cleared, nothing is done."""
+        if not self.saved:
+            return  # nothing was recorded: the choice waits for the next recording
+        action = config.read_when_done()
+        if action == "nothing":
+            return
+        try:
+            config.write_when_done("nothing")
+        except OSError:
+            log.warning("Could not clear %s: the computer is not changed", config.WHEN_DONE_FILE.name)
+            return
+        log.info("After the session: the computer will %s", action)
+        winutil.power_off(action)
 
     def _finish(self, recording: Recording, last_sound_epoch: float | None, tail: float,
                 sound_seconds: float) -> bool:

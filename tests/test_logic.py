@@ -473,6 +473,66 @@ class JoinAndRecordNowTests(unittest.TestCase):
                              ("record", link or None, "x", 5.0))
 
 
+class WhenDoneTests(unittest.TestCase):
+    """What the computer does once a recording is saved: the choice of the window's box, kept in a file."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.enterContext(mock.patch.object(config, "WHEN_DONE_FILE", Path(folder.name, "when_done.json")))
+
+    def test_the_choice_is_read_from_the_file_and_is_nothing_when_missing_or_wrong(self):
+        self.assertEqual(config.read_when_done(), "nothing")  # no file yet
+        config.write_when_done("sleep")
+        self.assertEqual(config.read_when_done(), "sleep")
+        for text in ("this is not json", '{"when_done": "format c:"}', "[1, 2]"):
+            config.WHEN_DONE_FILE.write_text(text, encoding="utf-8")
+            self.assertEqual(config.read_when_done(), "nothing", text)
+
+    def test_a_saved_recording_does_what_the_file_says_once_and_then_clears_it(self):
+        from smartrecord import winutil
+        from smartrecord.session import Session
+
+        config.write_when_done("hibernate")
+        session = Session(CFG, "Sync")
+        session.saved = [Path("Sync.mp4")]
+        with mock.patch.object(winutil, "power_off") as power_off:
+            session._power_off_when_done()
+            session._power_off_when_done()  # the first one cleared the choice: nothing more happens
+        power_off.assert_called_once_with("hibernate")
+        self.assertEqual(config.read_when_done(), "nothing")
+
+    def test_without_a_saved_recording_the_choice_waits_for_the_next_one(self):
+        from smartrecord import winutil
+        from smartrecord.session import Session
+
+        config.write_when_done("sleep")
+        with mock.patch.object(winutil, "power_off") as power_off:
+            Session(CFG, "Sync")._power_off_when_done()  # nothing was saved
+        power_off.assert_not_called()
+        self.assertEqual(config.read_when_done(), "sleep")
+
+    def test_a_choice_that_cannot_be_cleared_does_nothing(self):
+        from smartrecord import winutil
+        from smartrecord.session import Session
+
+        config.write_when_done("shut down")
+        session = Session(CFG, "Sync")
+        session.saved = [Path("Sync.mp4")]
+        with mock.patch.object(config, "write_when_done", side_effect=OSError("disk full")), \
+                mock.patch.object(winutil, "power_off") as power_off:
+            session._power_off_when_done()
+        power_off.assert_not_called()  # otherwise every later recording would do it again
+
+    def test_power_off_does_nothing_unless_it_is_a_power_action(self):
+        from smartrecord import winutil
+
+        with mock.patch.object(winutil.subprocess, "run") as run:
+            for action in ("nothing", "", "format c:"):
+                winutil.power_off(action)
+        run.assert_not_called()
+
+
 class FakeIcon:
     """Records what a session does to its notification-area icon."""
 

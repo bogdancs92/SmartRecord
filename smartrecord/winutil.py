@@ -52,6 +52,24 @@ _u32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes
 _u32.SetForegroundWindow.argtypes = [wintypes.HWND]
 
 
+def power_off(action: str) -> None:
+    """Shuts down, hibernates or sleeps the computer ("shut down", "hibernate" or "sleep"). A shut down or a
+    hibernation comes after a countdown of 30 seconds, so that there is a moment to cancel it (shutdown /a)."""
+    if action not in ("shut down", "hibernate", "sleep"):
+        return  # anything else must never shut the computer down
+    if action == "sleep":
+        subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], check=False,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+        return
+    delay = 30
+    subprocess.run(
+        ["shutdown", "/" + {"shut down": "s", "hibernate": "h"}[action],
+         "/t", str(delay), "/c", f"SmartRecord saved the recording. This computer will {action} in {delay} "
+                                 "seconds (to cancel: shutdown /a)"],
+        check=False, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+
+
 class _MonitorInfo(ctypes.Structure):  # MONITORINFO
     _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
                 ("dwFlags", wintypes.DWORD)]

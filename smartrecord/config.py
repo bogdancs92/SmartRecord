@@ -48,6 +48,8 @@ LOCAL_FILE = DATA_DIR / "local.json"  # this computer's own copy of what it sche
 DEFAULT_LIST_FILE = DATA_DIR / "meeting-list.json"  # the meeting list while "meeting_file" is empty
 LOG_DIR = DATA_DIR / "logs"
 STATUS_FILE = LOG_DIR / "status.json"
+WHEN_DONE_FILE = DATA_DIR / "when_done.json"  # the window's box: what the computer does once a recording is saved
+WHEN_DONE_CHOICES = ("nothing", "shut down", "hibernate", "sleep")
 LOCK_WAIT_SECONDS = 10  # how long a change waits for another computer to finish its own
 LOCK_STALE_SECONDS = 120  # a lock this old was left by a computer that stopped in the middle of a change
 
@@ -99,6 +101,20 @@ def _write_json(path: Path, data) -> None:
 
 def save_config(cfg: dict) -> None:
     _write_json(CONFIG_FILE, cfg)
+
+
+def read_when_done() -> str:
+    """What the computer does once a recording is saved, as the window's box left it in WHEN_DONE_FILE: "nothing"
+    unless the file holds one of WHEN_DONE_CHOICES (or cannot be read)."""
+    try:
+        choice = json.loads(WHEN_DONE_FILE.read_text(encoding="utf-8")).get("when_done")
+    except (OSError, ValueError, AttributeError):
+        return "nothing"
+    return choice if choice in WHEN_DONE_CHOICES else "nothing"
+
+
+def write_when_done(choice: str) -> None:
+    _write_json(WHEN_DONE_FILE, {"when_done": choice})
 
 
 def apply_overrides(cfg: dict, overrides: list[str]) -> dict:

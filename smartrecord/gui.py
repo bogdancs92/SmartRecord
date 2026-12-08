@@ -213,6 +213,39 @@ class App(tk.Tk):
         ttk.Spinbox(row, from_=1, to=180, increment=1, width=5, textvariable=self.silence_var).pack(side="left")
         ttk.Label(row, text="min without sound").pack(side="left", padx=(6, 0))
         ttk.Label(row, text="(for this recording or meeting)", foreground="gray").pack(side="left", padx=6)
+        # What the computer does once a recording is saved. The box is kept in config.WHEN_DONE_FILE: the recording
+        # session reads it when it saves, then clears it. The box follows the file (see _follow_when_done_file).
+        self.when_done_var = tk.StringVar(value=config.read_when_done())
+        self.when_done_box = ttk.Combobox(row, textvariable=self.when_done_var, width=12, state="readonly",
+                                          values=list(config.WHEN_DONE_CHOICES))
+        self.when_done_box.pack(side="left", padx=(12, 0))
+        self.when_done_box.bind("<<ComboboxSelected>>", self._on_when_done_chosen)
+        self.when_done_label = tk.StringVar()
+        ttk.Label(row, textvariable=self.when_done_label, foreground="gray").pack(side="left", padx=(6, 0))
+        self._show_when_done()
+
+    def _on_when_done_chosen(self, _event=None) -> None:
+        """The box was changed: the choice goes into the file that the recording session reads when it saves."""
+        try:
+            config.write_when_done(self.when_done_var.get())
+        except OSError as exc:
+            log.warning("Could not keep the choice of what to do when done: %s", exc)
+        self._show_when_done()
+
+    def _show_when_done(self) -> None:
+        choice = self.when_done_var.get()
+        if choice == "nothing":
+            text = "(what the computer does once a recording is saved; the choice is cleared after that)"
+        else:
+            text = f"the computer will {choice} once a recording is saved; the choice is cleared after that"
+        self.when_done_label.set(text)
+
+    def _follow_when_done_file(self) -> None:
+        """A recording session clears the choice once it has done it: the box then shows nothing too."""
+        choice = config.read_when_done()
+        if choice != self.when_done_var.get():
+            self.when_done_var.set(choice)
+            self._show_when_done()
 
     def _build_list(self) -> None:
         box = ttk.LabelFrame(self, text=" Scheduled meetings ", padding=10)
@@ -369,6 +402,7 @@ class App(tk.Tk):
             messagebox.showerror("SmartRecord", "\n".join(result.problems), parent=self)
 
     def _poll_status(self) -> None:
+        self._follow_when_done_file()  # a recording session clears the choice once it has done it
         if winutil.session_running():
             text = "● Recording session running"
             try:
