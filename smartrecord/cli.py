@@ -76,6 +76,10 @@ def cmd_list(args, cfg) -> int:
             print(f"{'':32} [{colour}] {text}")
     if shown.computers:
         print("Computers using this list:", ", ".join(shown.computers))
+    for name in shown.computers:  # the ones with a recording session: what it is doing
+        kind, text = shown.doing(name)
+        if kind not in ("idle", "unknown"):
+            print(f"{name}: {text}")
     return 0
 
 

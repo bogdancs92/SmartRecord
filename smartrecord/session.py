@@ -18,7 +18,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import browser, config, links, tray, winutil
+from . import activity, browser, config, links, tray, winutil
 from .recorder import Recording, find_ffmpeg
 from .winaudio import SessionMeter, device_name
 
@@ -58,7 +58,8 @@ def silence_limits(cfg: dict) -> tuple[float, float]:
 
 
 class Session:
-    # What the icon in the notification area shows for each status written below.
+    # What the icon in the notification area shows for each status written below, and what the meeting list says
+    # this computer is doing (activity.py): the same three words.
     ICON_STATES = {"waiting": tray.WAITING, "in meeting, waiting for sound": tray.WAITING,
                    "recording": tray.RECORDING, "saving": tray.SAVING}
 
@@ -69,12 +70,14 @@ class Session:
         self.apps = {a.lower() for a in apps} if apps else None
         self.saved: list[Path] = []
         self.icon = tray.NO_ICON  # the notification-area icon, shown by run()
+        self.report = activity.NO_REPORT  # tells the meeting list what this session does, started by run()
         self.window: browser.BrowserWindow | None = None  # the browser window opened for the meeting, if any
 
-    # -- status shown by the GUI and by the icon in the notification area ----
+    # -- status shown by the GUI, by the icon in the notification area and to the other computers ----
     def _status(self, state: str, **extra) -> None:
         if state in self.ICON_STATES:
             self.icon.show(self.ICON_STATES[state])
+            self.report.set(self.ICON_STATES[state])
         try:
             config.LOG_DIR.mkdir(parents=True, exist_ok=True)
             data = {"state": state, "title": self.title, "pid": os.getpid(), "since": time.time(), **extra}
@@ -109,12 +112,14 @@ class Session:
         winutil.keep_awake(True)
         try:
             self.icon = tray.start(self.title, bool(self.cfg.get("tray_icon", True)))
+            self.report = activity.start(self.cfg, self.title)
             return self._run(lock)
         finally:
             self._close_window()  # whatever went wrong: a full-screen window has no buttons to close it with
             self.icon.close()
             winutil.keep_awake(False)
             self._status("finished", files=[str(p) for p in self.saved])
+            self.report.stop()  # before the lock is released: the next session writes its own line after this one's end
             lock.release()
 
     def _run(self, lock: winutil.SessionLock) -> int:

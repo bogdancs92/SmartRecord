@@ -25,6 +25,9 @@ ERRORS = (ValueError, scheduler.SchedulerError, config.ListError)  # shown to th
 CHECK_EVERY_MS = 60_000  # the window looks at the meeting list every minute
 # The dot in front of each meeting: has the computer it is assigned to got it?
 DOT_COLORS = {"received": "#2e9e4f", "waiting": "#f08c00", "done": "#a0a4a8", "unknown": "#a0a4a8"}
+# The dot in front of each computer: what it is doing now. Red and amber are the colours of the icon next to the clock.
+ACTIVITY_COLORS = {"recording": "#e5383b", "waiting": "#ffb020", "stale": "#a0a4a8", "idle": "#a0a4a8",
+                   "unknown": "#a0a4a8"}
 # How a meeting is opened (setting "meeting_browser"): the value, what the user reads, and what it means.
 BROWSER_CHOICES = (
     (browser.DEFAULT, "As before",
@@ -99,6 +102,7 @@ class App(tk.Tk):
         self.list_problem = ""  # what is wrong with the meeting list right now ("" = nothing)
         self._checking = False  # a look at the meeting list is queued or running
         self._dots = {state: self._make_dot(color) for state, color in DOT_COLORS.items()}
+        self._activity_dots = {kind: self._make_dot(color) for kind, color in ACTIVITY_COLORS.items()}
         self._build_form()
         self._build_status()  # before the list: if the window is short, the list gives way, not the buttons below
         self._build_list()
@@ -216,13 +220,20 @@ class App(tk.Tk):
         columns = {"title": ("Title", 160), "next": ("Next start", 130), "repeat": ("Repeat", 85),
                    "silence": ("Stop after", 75), "computer": ("Recorded by", 110), "status": ("Status", 230),
                    "link": ("Link", 200)}
-        self.shared_var, self.computers_var, self.news_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.shared_var, self.news_var = tk.StringVar(), tk.StringVar()
         ttk.Label(box, textvariable=self.shared_var, foreground="gray").pack(side="top", anchor="w", pady=(0, 6))
         buttons = ttk.Frame(box)
         buttons.pack(side="bottom", fill="x", pady=(8, 0))
         change = ttk.Frame(box)
         change.pack(side="bottom", fill="x", pady=(8, 0))
-        ttk.Label(box, textvariable=self.computers_var).pack(side="bottom", anchor="w", pady=(6, 0))
+        # The computers that use the list, each with what it is doing now (the dot: red = recording, amber = waiting
+        # for the start). One row each, up to six; more are reached with the mouse wheel.
+        self.computer_tree = ttk.Treeview(box, columns=("doing",), show="tree headings", height=1, selectmode="none")
+        self.computer_tree.heading("#0", text="Computers using this list", anchor="w")
+        self.computer_tree.heading("doing", text="Right now", anchor="w")
+        self.computer_tree.column("#0", width=self.px(230), minwidth=self.px(230), stretch=False)
+        self.computer_tree.column("doing", stretch=True)
+        self.computer_tree.pack(side="bottom", fill="x", pady=(6, 0))
         ttk.Label(box, textvariable=self.news_var, foreground="#b45f06").pack(side="bottom", anchor="w", pady=(6, 0))
         self.tree = ttk.Treeview(box, columns=list(columns), show="tree headings", height=7, selectmode="browse")
         self.tree.heading("#0", text="")
@@ -303,8 +314,12 @@ class App(tk.Tk):
         else:
             self.shared_var.set(f"Meeting list kept on this PC: {path}   (Settings: choose a file the other "
                                 "computers can reach)")
-        names = [f"{name} (this PC)" if config.same_computer(name, self.me) else name for name in shown.computers]
-        self.computers_var.set("Computers using this list: " + (", ".join(names) or "none yet"))
+        self.computer_tree.delete(*self.computer_tree.get_children())
+        for name in shown.computers:
+            kind, doing = shown.doing(name)
+            label = f"{name} (this PC)" if config.same_computer(name, self.me) else name
+            self.computer_tree.insert("", "end", text=label, image=self._activity_dots[kind], values=(doing,))
+        self.computer_tree.configure(height=max(1, min(len(shown.computers), 6)))
 
     def check_list(self, quiet: bool = False) -> None:
         """Looks at the meeting list: schedules what is assigned to this PC, drops what was given to another computer
@@ -591,7 +606,10 @@ class SettingsWindow(tk.Toplevel):
             "The file holds the computers that use it and the meetings. When you schedule a meeting you choose which "
             "computer records it, and you can change that in the list. The dot in front of a meeting is orange until "
             "that computer has scheduled it, then green. Each computer looks at the file every minute while "
-            "SmartRecord is open, and when you click Refresh."
+            "SmartRecord is open, and when you click Refresh.\n\n"
+            "While a computer records, however the recording was started, it also writes in the file what it is "
+            "doing, and the list of computers shows it: a red dot while it records, an amber dot while it waits for "
+            "the start."
         )
         ttk.Label(box, text=explanation, wraplength=self.app.px(620), justify="left").grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(12, 0))

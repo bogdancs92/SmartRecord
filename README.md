@@ -124,7 +124,7 @@ SmartRecord doctor
 ```
 
 `list` shows the meeting list, the computer that records each meeting, and whether it has it yet (`[green]` or
-`[orange]`); `assign` chooses another computer for a meeting; `refresh` does what the window does every minute
+`[orange]`), then what each computer that is recording is doing; `assign` chooses another computer for a meeting; `refresh` does what the window does every minute
 (schedules what is assigned to this computer); `remove` deletes a meeting for every computer. `record <link>` joins and records now. `record --app zoom.exe` (no link) records the meeting you
 are already in. `browse <link>` opens a link in SmartRecord's own full-screen browser window, to see how it looks
 (Alt+F4 closes it). `meter` shows the live sound level of each app. Dates also accept
@@ -179,6 +179,18 @@ the same file on each computer; it is created if it does not exist). It holds th
   it. It schedules the meetings assigned to it, drops the ones given to another computer or removed, and writes into
   the file what it did. The dots on the other computers then change at their next look: orange to green when a
   computer got a meeting, green to orange when you give a meeting to another one.
+- **What each computer is doing right now.** The table **Computers using this list**, under the meetings, shows for
+  each computer what its recording session is doing: a **red** dot and *recording 'Weekly sync' since 14:02*; an
+  **amber** dot and *waiting for the start of 'Weekly sync' since 13:58* (the session has started, nobody has talked
+  yet); *saving the recording of ...* at the end; a grey dot and *not recording* otherwise. It is written by the
+  recording session itself, however that was started (a scheduled meeting, **Join & record now**, **Record selected
+  now**, or **Join & record now** with an empty Link to record the conference you are already in), so it works with
+  SmartRecord's window closed. The session puts it in the `activity` part of the file and takes it out when it ends.
+  The other computers show it at their next look (within a minute, or at **Refresh**). The session never waits for
+  the file: if it cannot be reached, the recording goes on and the line appears when it can.
+- **A computer that stops without saying so** (switched off, crashed) is noticed: a session renews its line every
+  minute, and a line that was not renewed for 5 minutes shows in grey as *no news since 14:35 (was recording
+  'Weekly sync')*. It goes away when that computer records again, or when SmartRecord is opened on it.
 - **A computer only answers while SmartRecord is open on it** (the window can stay minimized). A meeting scheduled
   earlier is recorded even when the window is closed, but a *new* assignment, or a change, waits for the window of
   that computer to look at the list. That is what an orange dot means.
@@ -267,6 +279,10 @@ file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
 - **A dot stays orange**: the computer chosen for that meeting has not looked at the list yet. SmartRecord must be
   open on it (it can be minimized). If the Status column names a problem (for example *Access is denied*), that is
   what Windows answered on that computer when it tried to schedule the meeting.
+- **A computer shows "no news since ..." in the table of computers**: it was recording, and has said nothing for more
+  than 5 minutes. It is off or asleep, it lost the network or the file, or its SmartRecord was killed. The clocks of
+  the computers should agree within a few minutes (the usual Windows time sync does), or a line looks out of date too
+  early.
 
 ## Building the installer
 
@@ -293,8 +309,9 @@ local.json           this PC's own copy of the meetings it scheduled (not in git
 meeting-list.json    the meeting list when no shared file is set (not in git); with a shared file, that file is the list
 logs\                one log per session
 smartrecord\         the program (Python): session.py (logic), recorder.py (ffmpeg),
-                     winaudio.py (Windows sound), scheduler.py (Task Scheduler, meeting list), tray.py (icon next
-                     to the clock), browser.py (full-screen browser windows), gui.py, cli.py
+                     winaudio.py (Windows sound), scheduler.py (Task Scheduler, meeting list), activity.py (what a
+                     session is doing, written into the meeting list), tray.py (icon next to the clock),
+                     browser.py (full-screen browser windows), gui.py, cli.py
 browser\             temporary data of a browser window, deleted at the end of each session (not in git)
 packaging\           PyInstaller recipe, Inno Setup script, icon generator, notices (used by build.bat)
 tests\               unit tests: .venv\Scripts\python -m unittest discover -s tests -t .

@@ -5,23 +5,37 @@ Task Scheduler is replaced by one FakeSchtasks per computer, so these tests neve
 Run: python -m unittest -v"""
 import contextlib
 import io
+import itertools
+import json
 import os
 import re
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 from xml.sax.saxutils import escape, unescape
 
-from smartrecord import cli, config, scheduler
+from smartrecord import activity, cli, config, scheduler
 from smartrecord.config import Meeting
 
 CFG = dict(config.DEFAULT_CONFIG)
 PROGRAM = r"C:\Apps\SmartRecord\SmartRecord.exe"
 LINK = "https://zoom.us/j/123456789"
 FUTURE = datetime(2099, 1, 1, 10, 0)
+NOW = datetime(2026, 12, 8, 14, 5).astimezone()  # a local time
+
+
+def activity_line(state="recording", began=3, seen=0, title="Weekly sync", now=None):
+    """What a computer writes about its session: it got into `state` `began` minutes before `now` and said so `seen`
+    minutes before `now` (`now` is the real time unless given)."""
+    now = now or datetime.now().astimezone()
+
+    def utc(minutes_ago):
+        return (now - timedelta(minutes=minutes_ago)).astimezone(timezone.utc).isoformat(timespec="seconds")
+
+    return config.Activity(state, title, utc(began), utc(seen))
 
 
 def completed(returncode=0, stdout="", stderr=""):
@@ -399,6 +413,177 @@ class SyncTests(SharedListTests):
             self.assertEqual(scheduler.sync(self.cfg), ["Sync: Access is denied."])
 
 
+class ActivityTextTests(unittest.TestCase):
+    """How a computer's line in the list reads to the others."""
+
+    def test_a_computer_with_no_line_is_not_recording(self):
+        self.assertEqual(activity.describe(None), ("idle", "not recording"))
+
+    def test_the_text_says_what_the_computer_is_doing_and_since_when(self):
+        for state, kind, text in (
+                ("waiting", "waiting", "waiting for the start of 'Weekly sync' since 14:02"),
+                ("recording", "recording", "recording 'Weekly sync' since 14:02"),
+                ("saving", "recording", "saving the recording of 'Weekly sync' since 14:02")):
+            with self.subTest(state=state):
+                self.assertEqual(activity.describe(activity_line(state, now=NOW), NOW), (kind, text))
+
+    def test_a_line_that_is_not_renewed_is_shown_as_out_of_date(self):
+        stopped = activity_line("recording", began=40, seen=10, now=NOW)  # nothing for ten minutes: it stopped
+        self.assertEqual(activity.describe(stopped, NOW),
+                         ("stale", "no news since 13:55 (was recording 'Weekly sync')"))
+        late = activity_line("recording", began=40, seen=4, now=NOW)  # a renewal or two late: it goes on
+        self.assertEqual(activity.describe(late, NOW)[0], "recording")
+
+    def test_the_day_is_shown_when_it_is_not_today(self):
+        line = activity_line("recording", began=26 * 60, now=NOW)  # began yesterday, and is renewed
+        line.seen = activity_line(now=NOW).seen
+        began = NOW - timedelta(minutes=26 * 60)
+        self.assertEqual(activity.describe(line, NOW),
+                         ("recording", f"recording 'Weekly sync' since {began:%a %d %b %H:%M}"))
+
+    def test_a_line_whose_times_cannot_be_read_breaks_nothing(self):
+        for seen in ("garbage", "", "0001-01-01T00:00:00+00:00", "9999-12-31T23:59:59+00:00"):
+            with self.subTest(seen=seen):
+                kind, text = activity.describe(config.Activity("recording", "Weekly sync", "garbage", seen), NOW)
+                self.assertIn("Weekly sync", text)
+                self.assertIn(kind, ("stale", "recording"))
+
+    def test_the_icon_and_the_list_use_the_same_words(self):
+        from smartrecord import tray
+
+        self.assertEqual({tray.WAITING, tray.RECORDING, tray.SAVING}, set(activity.DOING))
+
+
+class ActivityTests(SharedListTests):
+    """A computer that records writes what it is doing into the list, so that the other computers can see it."""
+
+    def line(self, name="PC-A", path=None):
+        """The computer's line in the list now (None: it has none, or the file was being replaced at that moment)."""
+        try:
+            return config.read_list(path or self.path).activity_of(name)
+        except config.ListError:
+            return None
+
+    def wait_until(self, condition, what):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, f"gave up waiting for {what}")
+            time.sleep(0.02)
+
+    def report(self, computer="PC-A", path=None):
+        reporter = activity.Reporter(path or self.path, computer, "Weekly sync").start()
+        self.addCleanup(reporter.stop)
+        return reporter
+
+    def test_a_session_writes_what_it_does_and_takes_it_out_when_it_ends(self):
+        reporter = self.report()
+        self.wait_until(self.line, "the first line")
+        self.assertEqual((self.line().state, self.line().title), ("waiting", "Weekly sync"))
+        reporter.set("recording")
+        self.wait_until(lambda: self.line() and self.line().state == "recording", "the new state")
+        reporter.set("saving")
+        self.wait_until(lambda: self.line() and self.line().state == "saving", "the last state")
+        reporter.stop()  # waits until the line is out
+        self.assertIsNone(self.line())
+        self.assertEqual(config.read_list(self.path).computers, ["PC-A"])  # it uses the list, so others can pick it
+
+    def test_the_line_is_renewed_every_minute_while_the_session_lasts(self):
+        ticks = itertools.count()
+
+        def tick():
+            n = next(ticks)
+            return f"2026-12-08T13:{n // 60:02d}:{n % 60:02d}+00:00"
+
+        began, renewed = set(), set()
+
+        def renewed_three_times():
+            line = self.line()
+            if line:
+                began.add(line.since)
+                renewed.add(line.seen)
+            return len(renewed) >= 3
+
+        with mock.patch.object(activity, "HEARTBEAT_SECONDS", 0.05), mock.patch.object(activity, "_now", tick):
+            reporter = self.report()
+            self.wait_until(renewed_three_times, "three renewals")
+            reporter.stop()
+        self.assertEqual(began, {"2026-12-08T13:00:00+00:00"})  # it is still the same state, since the same moment
+
+    def test_a_list_that_cannot_be_reached_never_holds_the_session_back(self):
+        folder = self.root / "later" / "deeper"  # neither it nor its parent exists: the place cannot be reached
+        path = folder / "meeting-list.json"
+        with mock.patch.object(activity, "RETRY_SECONDS", 0.05), \
+                self.assertLogs("smartrecord.activity", "WARNING") as logs:
+            started = time.monotonic()
+            reporter = self.report(path=path)
+            reporter.set("recording")
+            self.assertLess(time.monotonic() - started, 1)  # the session does not wait for the list
+            time.sleep(0.3)  # several tries
+            self.assertFalse(folder.exists())  # a place that cannot be reached is not created
+            folder.mkdir(parents=True)  # the share is back
+            self.wait_until(lambda: self.line(path=path) and self.line(path=path).state == "recording",
+                            "the line, once the list can be reached")
+            reporter.stop()
+        self.assertEqual(len(logs.records), 1)  # told once, not at each try
+
+    def test_a_session_ends_even_when_its_line_cannot_be_taken_out(self):
+        reporter = self.report()
+        self.wait_until(self.line, "the line")
+        with mock.patch.object(config, "set_activity", side_effect=config.ListError("the share is down")), \
+                self.assertLogs("smartrecord.activity", "WARNING"):
+            reporter.stop()  # it comes back: a share that is down does not keep the session
+        self.assertIsNotNone(self.line())  # the line stays, and goes out of date for the others
+
+    def test_a_session_that_said_nothing_leaves_the_list_alone(self):
+        activity.Reporter(self.path, "PC-A", "Weekly sync").stop()
+        self.assertFalse(self.path.exists())
+
+    def test_the_other_computers_see_what_a_computer_is_doing(self):
+        self.b_joins_the_list()
+        self.assertEqual(scheduler.view(self.cfg).doing("PC-B"), ("idle", "not recording"))
+        config.set_activity(self.path, "PC-B", activity_line("waiting"))
+        kind, text = scheduler.view(self.cfg).doing("pc-b")  # the case does not matter
+        self.assertEqual(kind, "waiting")
+        self.assertIn("waiting for the start of 'Weekly sync' since", text)
+        config.set_activity(self.path, "PC-B", None)
+        self.assertEqual(scheduler.view(self.cfg).doing("PC-B")[0], "idle")
+        self.assertEqual(scheduler.view(self.gone).doing("PC-B"), ("unknown", ""))  # nothing is known
+
+    def test_a_change_to_the_list_keeps_the_lines_of_the_other_computers(self):
+        config.set_activity(self.path, "PC-B", activity_line("recording"))
+        scheduler.refresh(self.cfg)  # this computer looks at the list, and registers itself
+        self.put()  # and a meeting is added
+        self.assertEqual(self.line("PC-B").state, "recording")
+        self.assertEqual(config.read_list(self.path).computers, ["PC-A", "PC-B"])
+
+    def test_a_computer_clears_its_own_line_when_no_session_runs_here(self):
+        config.set_activity(self.path, "PC-A", activity_line("recording"))
+        config.set_activity(self.path, "PC-B", activity_line("recording"))
+        with mock.patch.object(scheduler.winutil, "session_running", return_value=True):
+            scheduler.refresh(self.cfg)
+        self.assertIsNotNone(self.line("PC-A"))  # a session is running here: the line is its
+        with mock.patch.object(scheduler.winutil, "session_running", return_value=False):
+            scheduler.refresh(self.cfg)
+        self.assertIsNone(self.line("PC-A"))  # the session was killed: nobody else would take the line out
+        self.assertIsNotNone(self.line("PC-B"))  # another computer's line is not for this one to judge
+
+    def test_a_line_that_cannot_be_understood_never_makes_the_list_unreadable(self):
+        for bad in ("garbage", ["a"], None, {"PC-B": "x", "PC-C": {"state": "recording"}}):
+            with self.subTest(activity=bad):
+                self.path.write_text(json.dumps({"computers": ["PC-A"], "activity": bad, "meetings": []}),
+                                     encoding="utf-8")
+                self.assertEqual(config.read_list(self.path).activity, {})
+        self.path.write_text(json.dumps({"computers": ["PC-A"], "meetings": []}), encoding="utf-8")  # an older file
+        self.assertEqual(config.read_list(self.path).computers, ["PC-A"])
+
+    def test_a_list_written_before_activity_existed_is_not_rewritten_for_it(self):
+        self.path.write_text(json.dumps({"computers": ["PC-A"], "meetings": []}), encoding="utf-8")
+        stamp = self.path.stat().st_mtime_ns
+        config.update_list(self.path, lambda current: current.add_computer("PC-A"))
+        scheduler.refresh(self.cfg)
+        self.assertEqual(self.path.stat().st_mtime_ns, stamp)
+
+
 class CommandLineTests(SharedListTests):
     """The commands, against the fake Task Scheduler and the temporary files only."""
 
@@ -433,6 +618,18 @@ class CommandLineTests(SharedListTests):
         self.assertIn("[green] PC-B has it", self.run_cli("list")[1])
         self.assertEqual(self.run_cli("remove", meeting_id)[0], 0)
         self.assertEqual(self.run_cli("remove", meeting_id), (1, f"No meeting with id {meeting_id}\n"))
+
+    def test_list_shows_what_the_computers_are_doing(self):
+        self.b_joins_the_list()
+        self.assertNotIn("PC-B:", self.run_cli("list")[1])  # nothing is going on
+        config.set_activity(self.path, "PC-B", activity_line("recording"))
+        config.set_activity(self.path, "PC-A", activity_line("waiting", title="Board call"))
+        out = self.run_cli("list")[1]
+        self.assertIn("Computers using this list: PC-A, PC-B", out)
+        self.assertIn("PC-A: waiting for the start of 'Board call' since", out)
+        self.assertIn("PC-B: recording 'Weekly sync' since", out)
+        config.set_activity(self.path, "PC-B", activity_line("recording", seen=30))  # nothing from it for 30 minutes
+        self.assertIn("PC-B: no news since", self.run_cli("list")[1])
 
     def test_adding_for_another_computer(self):
         self.b_joins_the_list()

@@ -9,6 +9,9 @@ until then.
 Every computer looks at the file every minute and changes it only when it has something to report. A change is made
 on the latest content of the file, one computer at a time (a lock file next to the list), so changes are not lost.
 
+A computer that runs a recording session, started by a meeting or by hand, also writes what it is doing ("activity":
+waiting for the start, recording...) so that the other computers can see it (activity.py).
+
 local.json is this computer's own copy of the meetings it scheduled: a recording starts from this copy, so it does not
 need the list to be reachable at meeting time.
 """
@@ -145,11 +148,24 @@ class Meeting:
 
 
 @dataclass
+class Activity:
+    """What a computer is doing now: the recording session it runs, however it was started (a scheduled meeting, Join &
+    record now, or recording what is already open). The computer writes it in the meeting list while the session
+    lasts, and takes it out when the session ends, so that the other computers can see it."""
+
+    state: str  # "waiting" (for the start: nobody has talked yet), "recording" or "saving"
+    title: str  # what it records
+    since: str  # when it got into this state (UTC: "2026-12-08T13:02:23+00:00", so a time zone does not matter)
+    seen: str  # when it last said so: every minute while the session lasts. A line that is not renewed is out of date
+
+
+@dataclass
 class MeetingList:
     """What the meeting list file holds."""
 
     computers: list[str] = field(default_factory=list)  # the computers that use the list
     meetings: list[Meeting] = field(default_factory=list)
+    activity: dict[str, Activity] = field(default_factory=dict)  # by computer: only those with a session running
 
     def get(self, meeting_id: str) -> Meeting | None:
         return next((m for m in self.meetings if m.id == meeting_id), None)
@@ -161,6 +177,16 @@ class MeetingList:
     def add_computer(self, name: str) -> None:
         if self.computer_named(name) is None:
             self.computers.append(name)
+
+    def activity_of(self, name: str) -> Activity | None:
+        return next((a for key, a in self.activity.items() if same_computer(key, name)), None)
+
+    def set_activity(self, name: str, activity: Activity | None) -> None:
+        """Sets what a computer is doing (None: nothing, its line is taken out)."""
+        for key in [key for key in self.activity if same_computer(key, name)]:
+            del self.activity[key]
+        if activity is not None:
+            self.activity[name] = activity
 
 
 @dataclass
@@ -202,9 +228,22 @@ def _meeting_from(data: dict) -> Meeting:
     return Meeting(**{key: value for key, value in data.items() if key in known})
 
 
+def _activity_from(data) -> dict[str, Activity]:
+    """The activity lines of a file. They are only there to be shown: a line that cannot be understood is left out,
+    it never makes the list unreadable (a missing "activity" is a list that has none)."""
+    known = {f.name for f in fields(Activity)}
+    found: dict[str, Activity] = {}
+    for name, item in (data.items() if isinstance(data, dict) else ()):
+        if isinstance(item, dict) and known <= item.keys():
+            found[str(name)] = Activity(**{key: str(item[key]) for key in known})
+    return found
+
+
 def _content(listing: MeetingList) -> dict:
     """What is written to the file: always in the same order, so that only real changes change the file."""
+    activity = sorted(listing.activity.items(), key=lambda item: item[0].casefold())
     return {"computers": sorted(listing.computers, key=str.casefold),
+            "activity": {name: asdict(a) for name, a in activity},
             "meetings": [asdict(m) for m in sorted(listing.meetings, key=lambda m: (m.start, m.id))]}
 
 
@@ -223,7 +262,8 @@ def read_list(path: Path) -> MeetingList:
     try:
         data = json.loads(text)
         return MeetingList([str(name) for name in data["computers"]],
-                           [_meeting_from(item) for item in data["meetings"]])
+                           [_meeting_from(item) for item in data["meetings"]],
+                           _activity_from(data.get("activity")))
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         raise ListError(f"{path} is damaged ({exc}); fix or delete it") from exc
 
@@ -302,6 +342,18 @@ def update_list(path: Path, change) -> MeetingList:
         if after != before:
             _save_file(path, after)
         return listing
+
+
+def set_activity(path: Path, computer: str, activity: Activity | None) -> None:
+    """Writes into the list what `computer` is doing now (and that it uses the list), or, with None, that it is doing
+    nothing. Taking a line out never creates the file. Raises ListError when the list cannot be changed right now."""
+
+    def change(listing: MeetingList) -> None:
+        if activity is not None:
+            listing.add_computer(computer)
+        listing.set_activity(computer, activity)
+
+    update_list(path, change)
 
 
 def start_list_from(old_cfg: dict, new_cfg: dict) -> int:

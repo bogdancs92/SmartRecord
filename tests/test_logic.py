@@ -604,6 +604,8 @@ class TrayIconTests(unittest.TestCase):
                     mock.patch.object(session_module.winutil, "SessionLock") as lock, \
                     mock.patch.object(session_module.winutil, "keep_awake"), \
                     mock.patch.object(session_module.tray, "start", return_value=icon) as start, \
+                    mock.patch.object(session_module.activity, "start",  # the real one writes into the meeting list
+                                      return_value=session_module.activity.NO_REPORT), \
                     mock.patch.object(session_module.Session, "_run", side_effect=RuntimeError("boom")), \
                     mock.patch.object(session_module.Session, "_status"):
                 lock.return_value.acquire.return_value = True
@@ -612,6 +614,65 @@ class TrayIconTests(unittest.TestCase):
             start.assert_called_once_with("Sync", setting)
             self.assertEqual(icon.calls, ["closed"])
             lock.return_value.release.assert_called_once()
+
+
+class SessionReportsToTheListTests(unittest.TestCase):
+    """What a session tells the meeting list about itself, whoever started it (activity.py)."""
+
+    def test_status_changes_reach_the_meeting_list(self):
+        from smartrecord.session import Session
+
+        session = Session(CFG, "Sync")
+        session.icon, session.report = FakeIcon(), mock.Mock()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(config, "LOG_DIR", Path(folder)), \
+                mock.patch.object(config, "STATUS_FILE", Path(folder, "status.json")):
+            for state in ("waiting", "recording", "saving", "in meeting, waiting for sound", "finished"):
+                session._status(state)
+        # the same words as the icon ("finished" is not one of them)
+        self.assertEqual([call.args[0] for call in session.report.set.call_args_list],
+                         ["waiting", "recording", "saving", "waiting"])
+
+    def test_a_session_has_no_report_until_it_runs(self):
+        from smartrecord import activity
+        from smartrecord.session import Session
+
+        self.assertIs(Session(CFG, "Sync").report, activity.NO_REPORT)
+        activity.NO_REPORT.set("recording")  # the stand-in accepts everything
+        activity.NO_REPORT.stop()
+
+    def test_the_line_is_taken_out_when_the_session_ends_before_the_lock_is_released(self):
+        from smartrecord import session as session_module
+
+        for failure in (None, RuntimeError("boom")):  # the session ends, or fails
+            order, report = [], mock.Mock()
+            report.stop.side_effect = lambda: order.append("line taken out")
+            with self.subTest(failure=failure), \
+                    mock.patch.object(session_module.winutil, "SessionLock") as lock, \
+                    mock.patch.object(session_module.winutil, "keep_awake"), \
+                    mock.patch.object(session_module.tray, "start", return_value=FakeIcon()), \
+                    mock.patch.object(session_module.activity, "start", return_value=report) as start, \
+                    mock.patch.object(session_module.Session, "_run", side_effect=failure or [0]), \
+                    mock.patch.object(session_module.Session, "_status"):
+                lock.return_value.acquire.return_value = True
+                lock.return_value.release.side_effect = lambda: order.append("lock released")
+                session = session_module.Session(CFG, "Sync")
+                if failure:
+                    with self.assertRaises(RuntimeError):
+                        session.run()
+                else:
+                    session.run()
+                start.assert_called_once_with(CFG, "Sync")
+                # the next session writes its own line once it has the lock: the old one must be out by then
+                self.assertEqual(order, ["line taken out", "lock released"])
+
+    def test_a_session_that_could_not_get_the_lock_reports_nothing(self):
+        from smartrecord import session as session_module
+
+        with mock.patch.object(session_module.winutil, "SessionLock") as lock, \
+                mock.patch.object(session_module.activity, "start") as start:
+            lock.return_value.acquire.return_value = False
+            self.assertEqual(session_module.Session(CFG, "Sync").run(), 2)
+        start.assert_not_called()  # it never recorded: the other session's line is not touched
 
 
 class ConfigTests(unittest.TestCase):

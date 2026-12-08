@@ -22,7 +22,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from xml.sax.saxutils import escape, unescape
 
-from . import config
+from . import config, winutil
+from .activity import describe as describe_activity
 from .config import Meeting
 
 log = logging.getLogger(__name__)
@@ -380,11 +381,20 @@ class View:
     meetings: list[Meeting]  # the list; this computer's own copies while the list cannot be read
     computers: list[str]  # the computers that use the list
     problem: str = ""  # why the list is not read right now ("" = it is read)
+    activity: dict[str, config.Activity] = field(default_factory=dict)  # what each computer is doing, if anything
 
     def state(self, meeting: Meeting) -> tuple[str, str]:
         """("received" | "waiting" | "done" | "unknown", text): see delivery(). Nothing is known while the list cannot
         be read."""
         return ("unknown", "") if self.problem else delivery(meeting)
+
+    def doing(self, computer: str) -> tuple[str, str]:
+        """("recording" | "waiting" | "stale" | "idle" | "unknown", text): what a computer is doing now, see
+        activity.describe(). Nothing is known while the list cannot be read."""
+        if self.problem:
+            return "unknown", ""
+        return describe_activity(next((a for name, a in self.activity.items() if config.same_computer(name, computer)),
+                                      None))
 
 
 def view(cfg: dict) -> View:
@@ -396,7 +406,8 @@ def view(cfg: dict) -> View:
         except config.ListError:
             own = []
         return View(own, [config.computer_name()], str(exc))
-    return View(sorted(listing.meetings, key=lambda m: m.start), sorted(listing.computers, key=str.casefold))
+    return View(sorted(listing.meetings, key=lambda m: m.start), sorted(listing.computers, key=str.casefold),
+                activity=listing.activity)
 
 
 @dataclass
@@ -416,7 +427,8 @@ class Refresh:
 
 def _report(me: str, outcomes: dict[str, str], current: config.MeetingList) -> None:
     """Writes into the list what this computer found: that it uses the list, and for each meeting assigned to it that
-    it has the meeting (received_by) or why it could not schedule it (problem)."""
+    it has the meeting (received_by) or why it could not schedule it (problem). Also that it is not recording when no
+    session is running here: a session that was killed leaves its line behind."""
     current.add_computer(me)
     for meeting in current.meetings:
         if meeting.id in outcomes and config.same_computer(meeting.computer, me):  # not given away in the meantime
@@ -424,6 +436,8 @@ def _report(me: str, outcomes: dict[str, str], current: config.MeetingList) -> N
                 meeting.problem = outcomes[meeting.id]
             else:
                 meeting.received_by, meeting.problem = me, ""
+    if not winutil.session_running():
+        current.set_activity(me, None)
 
 
 def refresh(cfg: dict, verify: bool = True) -> Refresh:
@@ -472,10 +486,11 @@ def refresh(cfg: dict, verify: bool = True) -> Refresh:
             return meeting.problem == outcome
         return not meeting.problem and config.same_computer(meeting.received_by, me)
 
+    left_behind = listing.activity_of(me) is not None and not winutil.session_running()  # a session that was killed
     try:
         if result.changed:
             config.save_local(local)
-        if listing.computer_named(me) is None or not all(says_so(m) for m in mine.values()):
+        if listing.computer_named(me) is None or left_behind or not all(says_so(m) for m in mine.values()):
             config.update_list(path, functools.partial(_report, me, outcomes))
     except config.ListError as exc:
         result.problems.append(str(exc))
