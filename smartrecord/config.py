@@ -50,6 +50,11 @@ LOG_DIR = DATA_DIR / "logs"
 STATUS_FILE = LOG_DIR / "status.json"
 WHEN_DONE_FILE = DATA_DIR / "when_done.json"  # the window's box: what the computer does once a recording is saved
 WHEN_DONE_CHOICES = ("nothing", "shut down", "hibernate", "sleep")
+# Google OAuth for YouTube uploads: the token of the channel the user connected, and the "Desktop app" client of the
+# Google Cloud project (or a client_secret.json downloaded from it, put next to config.json).
+YOUTUBE_TOKEN_FILE = DATA_DIR / "youtube_token.json"
+YOUTUBE_CLIENT_FILE = DATA_DIR / "client_secret.json"
+YOUTUBE_PRIVACY = ("private", "unlisted", "public")
 LOCK_WAIT_SECONDS = 10  # how long a change waits for another computer to finish its own
 LOCK_STALE_SECONDS = 120  # a lock this old was left by a computer that stopped in the middle of a change
 
@@ -74,6 +79,12 @@ DEFAULT_CONFIG: dict = {
     "ffmpeg_path": "",
     "zoom_audio_apps": ["zoom.exe"],
     "zoom_meeting_window_class": "ZPContentViewWndClass",
+    # YouTube uploads. Create an OAuth client of type "Desktop app" in Google Cloud and paste its id and secret here
+    # (or put the downloaded client_secret.json next to config.json); then connect the channel in Settings.
+    "youtube_client_id": "",
+    "youtube_client_secret": "",
+    "youtube_privacy": "private",  # what an uploaded video is: private (default), unlisted or public
+    "youtube_category_id": "22",  # YouTube category: 22 = People & Blogs, 28 = Science & Technology
 }
 
 
@@ -161,6 +172,12 @@ class Meeting:
     computer: str = ""  # the computer that records it
     received_by: str = ""  # the computer that scheduled it: it is green once this is the same as `computer`
     problem: str = ""  # why `computer` could not schedule it (it stays orange)
+    # The YouTube video this meeting's recording was uploaded to (written into the shared list, so all computers see
+    # it). Empty until an upload succeeds.
+    youtube_url: str = ""
+    youtube_video_id: str = ""
+    youtube_channel: str = ""
+    youtube_uploaded_at: str = ""
 
 
 @dataclass

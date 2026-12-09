@@ -82,10 +82,12 @@ Open **SmartRecord** from the Start menu (from the source code: double-click **`
   the general value (5, the `split_after_silence_minutes` setting) and applies to the recording or meeting you
   start or schedule with the form; the list shows it per meeting. Use a short value (1-2) for a video, and a
   value longer than the longest pause for a meeting. From 0.5 to 180 minutes.
-- **Join & record now**: joins the pasted link immediately. With the **Link** field empty it records the
-  conference you are already in, in your own browser or app: SmartRecord opens nothing (whatever "Open meetings
-  with" says in the settings), puts its window in the taskbar so that it does not hide the conference, and starts
-  recording at the first sound from any app. The title defaults to "Recording".
+- **Join & record now**: joins the pasted link immediately. The recording is added to the meeting list at once, as
+  a meeting that is already over (**Done**), so that its recording can be uploaded from its line like any other.
+  With the **Link** field empty it records the conference you are already in, in your own browser or app:
+  SmartRecord opens nothing (whatever "Open meetings with" says in the settings), puts its window in the taskbar so
+  that it does not hide the conference, and starts recording at the first sound from any app. The title defaults
+  to "Recording". Nothing is added to the Windows Task Scheduler.
 - **Record selected now (this PC)**: joins the selected meeting immediately, on this computer.
 - **Stop recording**: saves the file and stops. You stay in the meeting (a browser window that SmartRecord
   opened closes, see [Open meetings in a full-screen browser](#open-meetings-in-a-full-screen-browser)).
@@ -94,6 +96,10 @@ Open **SmartRecord** from the Start menu (from the source code: double-click **`
   double-click to open this window and press *Stop recording*. Windows may put a new icon behind the **^**
   arrow: drag it next to the clock once and it stays there. `"tray_icon": false` in `config.json` switches it off.
 - **Recordings / Logs**: open the recordings folder and the log files.
+- **Upload to YouTube**: when a meeting is **Done** and its recording file is there, its line in the list has an
+  **Upload** cell. Click it to upload (a percentage shows while it runs), then **▶ Watch** opens the URL. The file
+  and the line stay until you remove them. See
+  [Upload recordings to YouTube](#upload-recordings-to-youtube).
 - **Settings**: chooses the file that holds the meeting list (see below) and **how meetings open** (as before,
   in Google Chrome, or in SmartRecord's own browser); *Other settings* opens `config.json`.
 - **Selected meeting is recorded by ... Change**: gives the selected meeting to another computer. **Remove
@@ -198,11 +204,48 @@ the same file on each computer; it is created if it does not exist). It holds th
   own copy of the meetings it scheduled. Nothing is changed on this PC while the list cannot be read.
 - Changing the file in **Settings** starts the new file as a copy of the current list, if it does not exist yet. An
   existing file is used as it is.
-- **Remove selected** deletes a meeting from the list; each computer drops its entry at its next look.
+- **Remove selected** deletes a meeting from the list; each computer drops its entry at its next look. If its recording
+  was uploaded to YouTube, it also asks whether to delete the recording file on this computer (the video on YouTube is
+  not touched).
 - A meeting that is over stays in the list (grey) until you remove it. It is not recorded again.
 - Changes are made one computer at a time (a small `.lock` file next to the list), always on the latest content of the
   file, so two computers never lose each other's changes. The file is plain JSON: you can read it, and remove a
   computer that no longer exists from its `computers` list by hand.
+
+## Upload recordings to YouTube
+
+A meeting that is **over** (the list says **Done**) and whose recording file is on this computer gets an
+**Upload** cell in its line. Click it; after a confirmation (file, title, channel, privacy) the upload runs in the
+background, the cell shows its percentage, and when it finishes the cell becomes **▶ Watch** (a click opens the
+video). The full URL is also shown below the list and in a message. **Nothing is deleted or removed automatically**:
+the recording file and the meeting line stay until you remove them yourself, so you can test the video first. The URL
+is also written in the shared meeting list, so the other computers show it too (the file itself stays on the computer
+that recorded it).
+
+On startup SmartRecord also looks in the recordings folder (the **Recordings** button opens it) for `.mp4` and `.m4a`
+files that no line in the list accounts for, and adds each as a **Done** line once. This makes recordings from before
+the upload feature existed (or files copied there by hand) uploadable too. A recording of a recurring meeting gets
+its own **Done** line, because a recurring meeting always has a next time and never shows an Upload cell itself. A
+file is not added twice, and nothing is scheduled with Windows for it; remove the line when you no longer need it.
+
+**Connect the channel once.** SmartRecord needs a Google OAuth client of its own; Google does not provide one for a
+program. On the Google Cloud console (https://console.cloud.google.com):
+
+1. Create a project (or use one), enable **YouTube Data API v3** in *APIs & Services > Library*.
+2. In *APIs & Services > OAuth consent screen*, configure it (External is fine; add your Google account as a test
+   user while the app is not published).
+3. In *APIs & Services > Credentials*, create an **OAuth client ID** of type **Desktop app**.
+4. Copy its **client id** and **client secret** into **Settings > Upload to YouTube**, or put the downloaded
+   `client_secret.json` next to `config.json` (in `%LOCALAPPDATA%\SmartRecord` for the installed program).
+5. Click **Connect YouTube channel...**. The browser asks which Google account to use; choose the account that owns
+   the channel. SmartRecord then shows the channel name. Uploads go to that channel only.
+
+The grant is `youtube.upload` (plus `youtube.readonly`, to show the channel name). The refresh token is kept in
+`youtube_token.json` in the data folder; **Disconnect** forgets it. The Google account must have the channel; a
+Brand Account works if you choose that account/channel during consent. Videos are **private** by default: only the
+channel's own account sees them until you make them public on YouTube. Change *Uploaded videos are* to `unlisted`
+(anyone with the URL) or `public` in Settings if you prefer. The upload is resumable and reads the file in chunks (a
+network glitch is retried); it is never started automatically.
 
 ## Settings (`config.json`)
 
@@ -231,6 +274,12 @@ file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
 | `ffmpeg_path` | `""` | Use another ffmpeg instead of the bundled one |
 | `zoom_audio_apps` | `["zoom.exe"]` | Apps whose sound counts as the meeting |
 | `zoom_meeting_window_class` | `ZPContentViewWndClass` | Window that exists while in a Zoom meeting |
+| `youtube_client_id` | `""` | Google OAuth client id (type **Desktop app**) used to connect the YouTube channel; can be left empty when `client_secret.json` is in the data folder. Set it in **Settings** |
+| `youtube_client_secret` | `""` | The client's secret (not really secret for a desktop app). Set it in **Settings** |
+| `youtube_privacy` | `private` | What an uploaded video is: `private` (default), `unlisted` (anyone with the URL) or `public`. Set it in **Settings** |
+| `youtube_category_id` | `22` | YouTube category of the upload: 22 = People & Blogs, 28 = Science & Technology, ... |
+| `youtube_token.json` (not in config.json) | — | The connected channel's OAuth token, kept in the data folder; **Disconnect** in Settings deletes it |
+| `client_secret.json` (not in config.json) | — | Optional: the OAuth client downloaded from Google Cloud, instead of pasting its id and secret in Settings |
 
 ## Good to know
 
@@ -284,6 +333,17 @@ file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
   than 5 minutes. It is off or asleep, it lost the network or the file, or its SmartRecord was killed. The clocks of
   the computers should agree within a few minutes (the usual Windows time sync does), or a line looks out of date too
   early.
+- **Connect YouTube does nothing or says no OAuth client**: create the Google OAuth client as described in
+  [Upload recordings to YouTube](#upload-recordings-to-youtube) and paste its id and secret in Settings (or put
+  `client_secret.json` next to `config.json`). The browser must be able to open; if it does not, the error message
+  contains the address you can open yourself.
+- **The YouTube upload is refused with `quotaExceeded`**: the default YouTube Data API quota is 10,000 units a day
+  and one upload costs 1,600, so about six uploads a day. Ask Google for a quota increase for the Google Cloud
+  project, or upload on another day. `invalid_grant` means the authorization expired or was revoked: use
+  **Disconnect** then **Connect** again.
+- **A meeting is Done but its line has no Upload cell**: no recording file was found for it on this computer (it was
+  recorded on another computer, moved, or deleted), or it is empty. **Recordings** opens the folder; the file must be
+  `.mp4` (or `.m4a` for a sound-only recording) and named with the meeting title.
 
 ## Building the installer
 
@@ -307,12 +367,16 @@ setup.bat            one-time setup of the source-code environment
 build.bat            builds the installer: dist\SmartRecord-Setup-<version>.exe
 config.json          settings (the installed program keeps its files in %LOCALAPPDATA%\SmartRecord)
 local.json           this PC's own copy of the meetings it scheduled (not in git: it holds passcodes)
+recordings.json      which recording file belongs to a meeting (on this PC; used by the Upload button)
+youtube_token.json   the connected YouTube channel's token (not in git: it grants uploads)
+client_secret.json   optional Google OAuth client (not in git)
 meeting-list.json    the meeting list when no shared file is set (not in git); with a shared file, that file is the list
 logs\                one log per session
 smartrecord\         the program (Python): session.py (logic), recorder.py (ffmpeg),
                      winaudio.py (Windows sound), scheduler.py (Task Scheduler, meeting list), activity.py (what a
                      session is doing, written into the meeting list), tray.py (icon next to the clock),
-                     browser.py (full-screen browser windows), gui.py, cli.py
+                     browser.py (full-screen browser windows), youtube.py (OAuth + resumable upload),
+                     recordings.py (which file belongs to a meeting), gui.py, cli.py
 browser\             temporary data of a browser window, deleted at the end of each session (not in git)
 packaging\           PyInstaller recipe, Inno Setup script, icon generator, notices (used by build.bat)
 tests\               unit tests: .venv\Scripts\python -m unittest discover -s tests -t .

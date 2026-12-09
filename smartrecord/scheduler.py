@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from xml.sax.saxutils import escape, unescape
 
-from . import config, winutil
+from . import config, recordings, winutil
 from .activity import describe as describe_activity
 from .config import Meeting
 
@@ -318,6 +318,55 @@ def add_meeting(link: str, title: str, start: datetime, repeat: str, computer: s
     return meeting
 
 
+def adhoc_meeting(link: str, title: str, split_after_silence_minutes: float | None = None) -> Meeting:
+    """A meeting for a recording that starts right now, without having been planned ("Join & record now"). Its start
+    is just in the past, so the list shows it as done: it is only there to upload the recording from. It is not
+    scheduled with Windows, because the session is already running."""
+    link = link.strip()
+    title = title.strip() or ("Meeting" if link else "Recording")
+    me = config.computer_name()
+    start = datetime.now() - timedelta(minutes=1)
+    return Meeting(config.new_meeting_id(title), title, link, start.isoformat(timespec="minutes"), "once",
+                   split_after_silence_minutes, computer=me, received_by=me)
+
+
+def add_adhoc(meeting: Meeting, cfg: dict) -> None:
+    """Adds a meeting made by `adhoc_meeting` to the list. Nothing is scheduled: the recording is already running, and
+    the row stays as done so that its recording can be uploaded."""
+    def add(current: config.MeetingList) -> None:
+        current.add_computer(config.computer_name())
+        current.meetings.append(meeting)
+
+    config.update_list(config.list_file(cfg), add)
+
+
+def add_past_recordings(found: list[recordings.Found], cfg: dict) -> list[Meeting]:
+    """Adds a done line for each recording that is in the folder but not in the list yet, so that it can be uploaded.
+    Every file is registered with its new meeting, so that the next start does not add it again. Returns the new
+    meetings. Raises ListError (having changed nothing) when the list cannot be written."""
+    if not found:
+        return []
+    me = config.computer_name()
+    now = datetime.now()
+    pairs = []
+    for item in found:
+        title = item.title.strip() or "Recording"
+        start = item.recorded_at if item.recorded_at < now else now - timedelta(minutes=1)
+        meeting = Meeting(config.new_meeting_id(title), title, "", start.isoformat(timespec="minutes"), "once",
+                          None, computer=me, received_by=me)
+        pairs.append((meeting, item))
+
+    def add(current: config.MeetingList) -> None:
+        current.add_computer(me)
+        current.meetings.extend(meeting for meeting, _ in pairs)
+
+    config.update_list(config.list_file(cfg), add)
+    for meeting, item in pairs:
+        with contextlib.suppress(OSError):
+            recordings.register(meeting.id, Path(item.path), meeting.title)
+    return [meeting for meeting, _ in pairs]
+
+
 def assign(meeting_id: str, computer: str, cfg: dict) -> None:
     """Chooses the computer that records a meeting. It goes back to orange: the new computer schedules it the next
     time it looks at the list (this computer does it at once when it is the new one, and drops its own entry when it
@@ -341,6 +390,21 @@ def assign(meeting_id: str, computer: str, cfg: dict) -> None:
     problems = refresh(cfg, verify=False).problems  # this computer's own part, at once
     if problems:
         raise SchedulerError("\n".join(problems))
+
+
+def set_youtube(meeting_id: str, url: str, video_id: str, channel: str, cfg: dict) -> None:
+    """Writes into the shared list where the meeting's recording was uploaded. Every computer then shows the URL
+    (the file itself stays on the computer that recorded it)."""
+    when = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    def change(current: config.MeetingList) -> None:
+        meeting = current.get(meeting_id)
+        if meeting is None:
+            raise ValueError("This meeting is not in the meeting list any more, so the URL could not be saved there.")
+        meeting.youtube_url, meeting.youtube_video_id = url, video_id
+        meeting.youtube_channel, meeting.youtube_uploaded_at = channel, when
+
+    config.update_list(config.list_file(cfg), change)
 
 
 def remove_meeting(meeting_id: str, cfg: dict) -> bool:

@@ -11,6 +11,11 @@ config.json
 local.json
 meeting-list.json
 meeting-list.json.lock
+recordings.json
+
+# credentials: never commit these to a public repository
+youtube_token.json
+client_secret.json
 
 # build output (build.bat): the installer ends up in dist/
 build/

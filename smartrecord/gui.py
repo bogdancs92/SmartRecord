@@ -16,7 +16,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from . import __version__, browser, config, links, scheduler, winutil
+from . import __version__, browser, config, links, recordings, scheduler, winutil, youtube
 
 log = logging.getLogger(__name__)
 REPEAT_KEYS = {label: key for key, label in scheduler.REPEATS.items()}
@@ -101,6 +101,10 @@ class App(tk.Tk):
         self.meetings: dict[str, config.Meeting] = {}  # what the list shows, by id
         self.list_problem = ""  # what is wrong with the meeting list right now ("" = nothing)
         self._checking = False  # a look at the meeting list is queued or running
+        self._states: dict[str, str] = {}  # "done", "received"... for each row, as the list shows it
+        self._recordings: dict[str, recordings.Entry] = {}  # the file of a meeting that is over, by id
+        self._uploads: dict[str, int] = {}  # meeting id -> percent, while its upload runs
+        self._uploaded_urls: dict[str, str] = {}  # an upload that finished but whose list line is not reloaded yet
         self._dots = {state: self._make_dot(color) for state, color in DOT_COLORS.items()}
         self._activity_dots = {kind: self._make_dot(color) for kind, color in ACTIVITY_COLORS.items()}
         self._build_form()
@@ -116,6 +120,9 @@ class App(tk.Tk):
         self.after(300, self._poll_status)
         self.refresh()  # the list as it is, at once; then the look at it (which can be slow)
         self.check_list()
+        # Videos made before the list knew about them (or by hand) get a done line once, so that they can be uploaded.
+        self.in_background(self._scan_past_recordings, self._after_past_recordings,
+                           lambda text: self._news("Past recordings could not be added to the list: " + text))
         self.after(CHECK_EVERY_MS, self._every_minute)
 
     def px(self, pixels: int) -> int:
@@ -250,9 +257,10 @@ class App(tk.Tk):
     def _build_list(self) -> None:
         box = ttk.LabelFrame(self, text=" Scheduled meetings ", padding=10)
         box.pack(fill="both", expand=True, padx=12, pady=6)
-        columns = {"title": ("Title", 160), "next": ("Next start", 130), "repeat": ("Repeat", 85),
-                   "silence": ("Stop after", 75), "computer": ("Recorded by", 110), "status": ("Status", 230),
-                   "link": ("Link", 200)}
+        columns = {"title": ("Title", 150), "next": ("Next start", 120), "repeat": ("Repeat", 75),
+                   "silence": ("Stop after", 70), "computer": ("Recorded by", 100), "status": ("Status", 190),
+                   "youtube": ("YouTube", 120), "link": ("Link", 160)}
+        self.youtube_column = f"#{list(columns).index('youtube') + 1}"  # clicked like a button in a row
         self.shared_var, self.news_var = tk.StringVar(), tk.StringVar()
         ttk.Label(box, textvariable=self.shared_var, foreground="gray").pack(side="top", anchor="w", pady=(0, 6))
         buttons = ttk.Frame(box)
@@ -268,6 +276,8 @@ class App(tk.Tk):
         self.computer_tree.column("doing", stretch=True)
         self.computer_tree.pack(side="bottom", fill="x", pady=(6, 0))
         ttk.Label(box, textvariable=self.news_var, foreground="#b45f06").pack(side="bottom", anchor="w", pady=(6, 0))
+        self.youtube_var = tk.StringVar()
+        ttk.Label(box, textvariable=self.youtube_var, foreground="#1a73e8").pack(side="bottom", anchor="w", pady=(6, 0))
         self.tree = ttk.Treeview(box, columns=list(columns), show="tree headings", height=7, selectmode="browse")
         self.tree.heading("#0", text="")
         self.tree.column("#0", width=self.px(30), minwidth=self.px(30), stretch=False)
@@ -279,6 +289,7 @@ class App(tk.Tk):
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="left", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Button-1>", self._on_tree_click)
         ttk.Label(change, text="Selected meeting is recorded by").pack(side="left")
         self.assign_var = tk.StringVar()
         self.assign_box = ttk.Combobox(change, textvariable=self.assign_var, values=[self.me], state="readonly",
@@ -308,9 +319,27 @@ class App(tk.Tk):
         """Redraws the list from the meeting list file as it is now (read in the background)."""
         self.in_background(functools.partial(scheduler.view, self.cfg), self._show)
 
+    def _scan_past_recordings(self) -> list[str]:
+        """Adds a done line for every video in the recordings folder that no meeting accounts for yet."""
+        cfg = config.load_config()
+        listing = config.read_list(config.list_file(cfg))
+        found = recordings.unlisted(cfg, listing.meetings)
+        return [meeting.title for meeting in scheduler.add_past_recordings(found, cfg)]
+
+    def _after_past_recordings(self, titles: list[str]) -> None:
+        if not titles:
+            return
+        shown = ", ".join(titles[:5]) + (f" and {len(titles) - 5} more" if len(titles) > 5 else "")
+        self._news(f"Added {len(titles)} past recording(s) as Done: {shown}. Use Upload in their line.")
+        self.refresh()
+
     def _show(self, shown: scheduler.View) -> None:
         self.list_problem = shown.problem
         self.meetings = {m.id: m for m in shown.meetings}
+        self._states = {m.id: shown.state(m)[0] for m in shown.meetings}
+        # Only a meeting that is over can be uploaded; its recording file is looked up once for all such lines.
+        self._recordings = recordings.find_many(
+            [m for m in shown.meetings if self._states[m.id] == "done"], self.cfg)
         selected, top = self.tree.selection(), self.tree.yview()[0]
         self.tree.delete(*self.tree.get_children())
         for m in sorted(shown.meetings, key=lambda m: scheduler.next_start(m) or datetime.max):
@@ -319,7 +348,7 @@ class App(tk.Tk):
             state, text = shown.state(m)
             self.tree.insert("", "end", iid=m.id, image=self._dots[state], values=(
                 m.title, when_text(m), scheduler.REPEATS[m.repeat], f"{silence:g} min", m.computer or "-", text,
-                links.redact(m.link)))
+                self._youtube_text(m), links.redact(m.link)))
         still = [iid for iid in selected if self.tree.exists(iid)]
         if still:
             self.tree.selection_set(still)
@@ -332,11 +361,138 @@ class App(tk.Tk):
         self._on_select()
         self._show_location(shown)
 
+    def _youtube_url(self, meeting: config.Meeting) -> str:
+        """The URL of the meeting's uploaded video, from the shared list, a just-finished upload, or the local index."""
+        if meeting.youtube_url:
+            return meeting.youtube_url
+        if meeting.id in self._uploaded_urls:
+            return self._uploaded_urls[meeting.id]
+        entry = self._recordings.get(meeting.id)
+        return entry.youtube_url if entry is not None else ""
+
+    def _youtube_text(self, meeting: config.Meeting) -> str:
+        """What the YouTube cell shows: a clickable Upload button, the progress, or a link to watch the result."""
+        if meeting.id in self._uploads:
+            return f"Uploading {self._uploads[meeting.id]}%"
+        if self._youtube_url(meeting):
+            return "\u25b6 Watch"
+        entry = self._recordings.get(meeting.id)
+        if self._states.get(meeting.id) == "done" and entry is not None and entry.exists():
+            return "\u2b06 Upload"
+        return ""
+
+    def _update_youtube_cell(self, meeting_id: str) -> None:
+        meeting = self.meetings.get(meeting_id)
+        if meeting is not None and self.tree.exists(meeting_id):
+            self.tree.set(meeting_id, "youtube", self._youtube_text(meeting))
+        if self.tree.selection()[:1] == (meeting_id,):
+            self._show_youtube_url(meeting)
+
+    def _show_youtube_url(self, meeting: config.Meeting | None) -> None:
+        url = self._youtube_url(meeting) if meeting is not None else ""
+        self.youtube_var.set(f"Uploaded video: {url}   (the file and this line stay until you remove them)" if url
+                             else "")
+
     def _on_select(self, _event=None) -> None:
-        """Shows the computer the selected meeting is assigned to, ready to be changed."""
+        """Shows the computer the selected meeting is assigned to, and the URL of its uploaded video, if any."""
         meeting = self.meetings.get(self.tree.selection()[0]) if self.tree.selection() else None
         if meeting is not None and meeting.computer:
             self.assign_var.set(meeting.computer)
+        self._show_youtube_url(meeting)
+
+    def _on_tree_click(self, event) -> None:
+        """The YouTube cell of a line is a button: upload the recording, or open the uploaded video."""
+        if self.tree.identify("region", event.x, event.y) != "cell":
+            return
+        if self.tree.identify_column(event.x) != self.youtube_column:
+            return
+        meeting = self.meetings.get(self.tree.identify_row(event.y))
+        if meeting is None:
+            return
+        url = self._youtube_url(meeting)
+        if url:
+            winutil.open_uri(url)
+            return
+        if meeting.id in self._uploads:
+            return
+        entry = self._recordings.get(meeting.id)
+        if self._states.get(meeting.id) != "done" or entry is None or not entry.exists():
+            return
+        self._ask_and_upload(meeting, Path(entry.path))
+
+    def _ask_and_upload(self, meeting: config.Meeting, path: Path) -> None:
+        token = youtube.load_token()
+        if not token.connected:
+            if messagebox.askyesno(
+                    "SmartRecord", "No YouTube channel is connected yet.\n\nOpen Settings to connect the channel "
+                    "recordings are uploaded to?", parent=self):
+                SettingsWindow(self)
+            return
+        privacy = str(self.cfg.get("youtube_privacy") or "private")
+        video = youtube.video_title(meeting.title)
+        if not messagebox.askyesno(
+                "SmartRecord",
+                f"Upload this recording to YouTube?\n\nFile: {path.name}\nTitle: {video}\n"
+                f"Channel: {token.channel_title or token.channel_id}\nPrivacy: {privacy}\n\n"
+                "The file stays on this computer after the upload, and so does the line in the list: open the URL "
+                "and check the video before removing them.", parent=self):
+            return
+        self._start_upload(meeting, path)
+
+    def _start_upload(self, meeting: config.Meeting, path: Path) -> None:
+        cfg = config.load_config()  # the privacy and the client may have been changed in Settings meanwhile
+        self._uploads[meeting.id] = 0
+        self._update_youtube_cell(meeting.id)
+        self.youtube_var.set(f"Uploading {path.name} to YouTube...")
+        token = youtube.load_token()
+        channel = token.channel_title or token.channel_id
+
+        def progress(percent: int) -> None:
+            self._to_window.put(functools.partial(self._upload_progress, meeting.id, percent))
+
+        def work() -> None:  # a thread of its own: an upload takes minutes, the window stays usable
+            try:
+                answer = youtube.upload(cfg, path, meeting.title, progress=progress)
+            except Exception as exc:  # noqa: BLE001 - the window says what went wrong
+                log.exception("YouTube upload failed")
+                self._to_window.put(functools.partial(self._upload_failed, meeting.id, str(exc)))
+            else:
+                video_id = str(answer.get("id") or "")
+                url = youtube.watch_url(video_id)
+                self._to_window.put(functools.partial(self._upload_finished, meeting.id, path, url, video_id, channel))
+
+        threading.Thread(target=work, name=f"youtube-upload-{meeting.id}", daemon=True).start()
+
+    def _upload_progress(self, meeting_id: str, percent: int) -> None:
+        self._uploads[meeting_id] = percent
+        self._update_youtube_cell(meeting_id)
+        meeting = self.meetings.get(meeting_id)
+        self.youtube_var.set(f"Uploading {(meeting.title if meeting else 'the recording')} to YouTube... "
+                             f"{percent}%")
+
+    def _upload_failed(self, meeting_id: str, text: str) -> None:
+        self._uploads.pop(meeting_id, None)
+        self._update_youtube_cell(meeting_id)
+        self._show_error(f"The upload to YouTube did not work:\n\n{text}")
+
+    def _upload_finished(self, meeting_id: str, path: Path, url: str, video_id: str, channel: str) -> None:
+        self._uploads.pop(meeting_id, None)
+        self._uploaded_urls[meeting_id] = url
+        try:
+            recordings.mark_uploaded(meeting_id, path, url, video_id, channel)
+        except OSError as exc:
+            log.warning("Could not keep the YouTube URL with the local recording: %s", exc)
+        self._update_youtube_cell(meeting_id)
+        self.youtube_var.set(f"Uploaded: {url}   (the file and this line stay until you remove them)")
+        messagebox.showinfo(
+            "SmartRecord",
+            f"The recording was uploaded to {channel or 'YouTube'}.\n\n{url}\n\n"
+            "Open this URL and check the video. The recording file and the line in the list are unchanged: remove "
+            "them yourself once you are happy.", parent=self)
+        self.in_background(
+            functools.partial(scheduler.set_youtube, meeting_id, url, video_id, channel, self.cfg),
+            lambda _: self.refresh(),
+            lambda text: self._news("The upload worked, but the meeting list could not be updated: " + text))
 
     def _show_location(self, shown: scheduler.View) -> None:
         path = config.list_file(self.cfg)
@@ -499,16 +655,28 @@ class App(tk.Tk):
             return
         if link:
             self._warn_about(link)
-        launch("record", *([link] if link else []), "--title", title or ("Meeting" if link else "Recording"),
-               "--silence", f"{silence:g}")
+        own_silence = None if silence == self._default_silence() else silence
+        meeting = scheduler.adhoc_meeting(link, title or ("Meeting" if link else "Recording"), own_silence)
+        launch("record", *([link] if link else []), "--title", meeting.title, "--silence", f"{silence:g}",
+               "--meeting-id", meeting.id)
+        # The row is added in the background so that the recording starts at once; without the row its file could
+        # never be uploaded.
+        self.in_background(functools.partial(scheduler.add_adhoc, meeting, self.cfg),
+                           lambda _: self._after_adhoc(meeting),
+                           lambda text: self._news("The recording continues, but it could not be added to the "
+                                                   f"meeting list: {text}"))
         self.status_var.set("● Starting...")
         if not link:
             self.iconify()  # the video shows the screen: this window must not hide the conference
 
+    def _after_adhoc(self, meeting: config.Meeting) -> None:
+        self._news(f"'{meeting.title}' was added to the list: its recording can be uploaded there when it is done.")
+        self.refresh()
+
     def record_selected_now(self) -> None:
         meeting = self._selected()
         if meeting:
-            args = ["record", meeting.link, "--title", meeting.title]
+            args = ["record", meeting.link, "--title", meeting.title, "--meeting-id", meeting.id]
             if meeting.split_after_silence_minutes is not None:
                 args += ["--silence", f"{meeting.split_after_silence_minutes:g}"]
             launch(*args)
@@ -537,8 +705,37 @@ class App(tk.Tk):
                 f"Remove '{meeting.title}' from the meeting list?\n\nNo computer records it after that. The other "
                 "computers drop their entry the next time they look at the list.", parent=self):
             return
-        self.in_background(functools.partial(scheduler.remove_meeting, meeting.id, self.cfg),
-                           lambda _: self.refresh(), lambda text: (self._show_error(text), self.refresh()))
+        # An uploaded recording's file is no longer needed here once its line goes (the video stays on YouTube).
+        entry = self._recordings.get(meeting.id)
+        uploaded = bool(meeting.youtube_url or (entry.youtube_url if entry is not None else ""))
+        path = None
+        if uploaded and entry is not None and entry.exists():
+            if messagebox.askyesno(
+                    "SmartRecord",
+                    f"'{meeting.title}' was uploaded to YouTube:\n{meeting.youtube_url or entry.youtube_url}\n\n"
+                    f"Also delete the recording file from this computer?\n\n{entry.path}\n\n"
+                    "The video on YouTube is not touched. This cannot be undone.", parent=self):
+                path = Path(entry.path)
+        self.in_background(functools.partial(self._remove, meeting, path), self._after_remove,
+                           lambda text: (self._show_error(text), self.refresh()))
+
+    def _remove(self, meeting: config.Meeting, path: Path | None) -> str:
+        """Removes the line, then the file when the user asked for it. Returns why the file could not be deleted."""
+        scheduler.remove_meeting(meeting.id, self.cfg)
+        if path is None:
+            return ""
+        try:
+            path.unlink()
+        except OSError as exc:
+            return str(exc)
+        return ""
+
+    def _after_remove(self, problem: str) -> None:
+        self.refresh()
+        if problem:
+            messagebox.showwarning(
+                "SmartRecord", "The line was removed, but the recording file could not be deleted:\n\n" + problem,
+                parent=self)
 
     def repair(self) -> None:
         """Registers the meetings scheduled here with Windows again (after moving SmartRecord or changing
@@ -613,7 +810,7 @@ class App(tk.Tk):
 
 
 class SettingsWindow(tk.Toplevel):
-    """Which file holds the meeting list (one file every computer can reach, or this PC only), and how meetings open."""
+    """Which file holds the meeting list, how meetings open, and the YouTube channel recordings can be uploaded to."""
 
     def __init__(self, app: App) -> None:
         super().__init__(app)
@@ -661,6 +858,38 @@ class SettingsWindow(tk.Toplevel):
         if unusable:
             ttk.Label(choices, text=unusable, foreground="#b45f06", wraplength=self.app.px(620),
                       justify="left").pack(anchor="w")
+
+        youtube_box = ttk.LabelFrame(self, text=" Upload to YouTube ", padding=10)
+        youtube_box.pack(fill="x", padx=12, pady=6)
+        youtube_box.columnconfigure(1, weight=1)
+        self.youtube_id = tk.StringVar(value=app.cfg.get("youtube_client_id", ""))
+        self.youtube_secret = tk.StringVar(value=app.cfg.get("youtube_client_secret", ""))
+        self.youtube_privacy = tk.StringVar(value=app.cfg.get("youtube_privacy", "private"))
+        ttk.Label(youtube_box, text="Google client id").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(youtube_box, textvariable=self.youtube_id, width=48).grid(row=0, column=1, sticky="ew", pady=2)
+        ttk.Label(youtube_box, text="Google client secret").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(youtube_box, textvariable=self.youtube_secret, width=48, show="\u2022").grid(
+            row=1, column=1, sticky="ew", pady=2)
+        ttk.Label(youtube_box, text="Uploaded videos are").grid(row=2, column=0, sticky="w", padx=(0, 8))
+        ttk.Combobox(youtube_box, textvariable=self.youtube_privacy, values=list(config.YOUTUBE_PRIVACY),
+                     state="readonly", width=10).grid(row=2, column=1, sticky="w", pady=2)
+        self.youtube_status = tk.StringVar(value=youtube.connection_text())
+        ttk.Label(youtube_box, textvariable=self.youtube_status, foreground="#1a73e8").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        row = ttk.Frame(youtube_box)
+        row.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.youtube_connect_button = ttk.Button(row, text="Connect YouTube channel...", command=self.connect_youtube)
+        self.youtube_connect_button.pack(side="left")
+        ttk.Button(row, text="Disconnect", command=self.disconnect_youtube).pack(side="left", padx=6)
+        ttk.Label(youtube_box, foreground="gray", wraplength=self.app.px(620), justify="left", text=(
+            "In Google Cloud (console.cloud.google.com) enable the YouTube Data API and create an OAuth client of "
+            "type 'Desktop app'; paste its id and secret here, or put the downloaded client_secret.json next to "
+            "config.json. Connect once: uploads then go to the channel of the Google account you choose in the "
+            "browser. Nothing is uploaded automatically; a meeting that is over gets an Upload button in the list "
+            "when its recording file is there.")).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.youtube_busy = False
+        self._connect_result: list = []
+
         footer = ttk.Frame(self, padding=(12, 0, 12, 12))
         footer.pack(fill="x")
         ttk.Button(footer, text="Other settings (config.json)", command=app.open_config_file).pack(side="left")
@@ -685,10 +914,73 @@ class SettingsWindow(tk.Toplevel):
         if path:
             self.file.set(os.path.normpath(path))
 
+    def connect_youtube(self) -> None:
+        """Starts the Google consent page. It runs in a thread because it waits for the user in the browser."""
+        if self.youtube_busy:
+            return
+        cfg = {**config.load_config(), "youtube_client_id": self.youtube_id.get().strip(),
+               "youtube_client_secret": self.youtube_secret.get().strip(),
+               "youtube_privacy": self.youtube_privacy.get()}
+        self.youtube_busy = True
+        self.youtube_status.set("Waiting for Google: choose the account of the channel and accept in the browser...")
+        self.youtube_connect_button.configure(state="disabled")
+        self._connect_result = []
+
+        def work() -> None:  # no tkinter calls here
+            try:
+                self._connect_result.append(youtube.connect(cfg))
+            except Exception as exc:  # noqa: BLE001 - shown in the window
+                self._connect_result.append(str(exc))
+
+        threading.Thread(target=work, name="youtube-connect", daemon=True).start()
+        self._poll_connect()
+
+    def _poll_connect(self) -> None:
+        if not self.winfo_exists():
+            return
+        if not self._connect_result:
+            self.after(200, self._poll_connect)
+            return
+        result = self._connect_result[0]
+        self.youtube_busy = False
+        self.youtube_connect_button.configure(state="normal")
+        if isinstance(result, str):
+            self.youtube_status.set("No channel connected.")
+            messagebox.showerror("SmartRecord", result, parent=self)
+            return
+        # Keep the client in config.json at once: a later upload may need the refresh token, possibly after this
+        # window was closed, and it reads the client from there.
+        try:
+            cfg = config.load_config()
+            cfg.update({"youtube_client_id": self.youtube_id.get().strip(),
+                        "youtube_client_secret": self.youtube_secret.get().strip(),
+                        "youtube_privacy": self.youtube_privacy.get()})
+            config.save_config(cfg)
+            self.app.cfg = cfg
+        except OSError as exc:
+            log.warning("Could not keep the Google client in config.json: %s", exc)
+        self.youtube_status.set(youtube.connection_text(result))
+        messagebox.showinfo(
+            "SmartRecord",
+            f"Connected to the YouTube channel: {result.channel_title or result.channel_id}.\n\n"
+            "Uploads go to this channel. A meeting that is over gets an Upload button in its line when its recording "
+            "file is there.", parent=self)
+
+    def disconnect_youtube(self) -> None:
+        if not messagebox.askyesno(
+                "SmartRecord", "Disconnect the YouTube channel?\n\nVideos already uploaded are not touched. "
+                "Uploading again needs a new connection.", parent=self):
+            return
+        youtube.disconnect()
+        self.youtube_status.set(youtube.connection_text())
+
     def save(self) -> None:
         text = self.file.get().strip().strip('"').strip()
         cfg = config.load_config()
-        new_cfg = {**cfg, "meeting_file": text, "meeting_browser": self.browser.get()}
+        new_cfg = {**cfg, "meeting_file": text, "meeting_browser": self.browser.get(),
+                   "youtube_client_id": self.youtube_id.get().strip(),
+                   "youtube_client_secret": self.youtube_secret.get().strip(),
+                   "youtube_privacy": self.youtube_privacy.get()}
         try:
             is_folder = config.list_file(new_cfg).is_dir()
         except OSError:

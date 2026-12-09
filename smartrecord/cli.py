@@ -74,6 +74,8 @@ def cmd_list(args, cfg) -> int:
         colour = {"received": "green", "waiting": "orange", "done": "done"}.get(state)
         if colour:
             print(f"{'':32} [{colour}] {text}")
+        if meeting.youtube_url:
+            print(f"{'':32} [youtube] {meeting.youtube_url}")
     if shown.computers:
         print("Computers using this list:", ", ".join(shown.computers))
     for name in shown.computers:  # the ones with a recording session: what it is doing
@@ -126,7 +128,7 @@ def cmd_join(args, cfg) -> int:
         log.warning("Recording '%s' anyway: %s", meeting.title, note)
     log.info("Scheduled meeting '%s' starting", meeting.title)
     alert.play()  # the beeps come before the session listens, so they are not recorded
-    return Session(config.for_meeting(cfg, meeting), meeting.title, meeting.link).run()
+    return Session(config.for_meeting(cfg, meeting), meeting.title, meeting.link, meeting_id=meeting.id).run()
 
 
 def cmd_record(args, cfg) -> int:
@@ -136,7 +138,8 @@ def cmd_record(args, cfg) -> int:
     setup_logging(title)
     if args.silence is not None:
         cfg = {**cfg, "split_after_silence_minutes": args.silence}
-    return Session(cfg, title, args.link, set(args.app) if args.app else None).run()
+    return Session(cfg, title, args.link, set(args.app) if args.app else None,
+                   meeting_id=getattr(args, "meeting_id", "")).run()
 
 
 def cmd_browse(args, cfg) -> int:
@@ -262,6 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="only listen to this app's sound, e.g. zoom.exe (repeatable; default: any app)")
     p.add_argument("--silence", type=silence_option, metavar="MINUTES",
                    help="stop recording after this many minutes without sound (default: the setting in config.json)")
+    p.add_argument("--meeting-id", default="", help=argparse.SUPPRESS)  # the list's line: notes the file for Upload
     command("stop", "stop the running recording session (stays in the meeting)")
     p = command("browse", "open a link in SmartRecord's own full-screen browser window (meeting_browser=inapp)")
     p.add_argument("url")

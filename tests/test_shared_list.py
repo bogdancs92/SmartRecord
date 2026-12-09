@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 from xml.sax.saxutils import escape, unescape
 
-from smartrecord import activity, cli, config, scheduler
+from smartrecord import activity, cli, config, recordings, scheduler
 from smartrecord.config import Meeting
 
 CFG = dict(config.DEFAULT_CONFIG)
@@ -290,6 +290,63 @@ class RefreshTests(SharedListTests):
         outcomes = {"sync-1": ""}
         config.update_list(self.path, lambda current: scheduler._report("PC-A", outcomes, current))
         self.assertEqual(config.read_list(self.path).get("sync-1").received_by, "")
+
+
+class AdHocTests(SharedListTests):
+    """A recording started with "Join & record now" is in the list at once, so that it can be uploaded afterwards."""
+
+    def test_a_recording_started_now_is_shown_as_done_and_needs_no_windows_entry(self):
+        meeting = scheduler.adhoc_meeting(LINK, "Board call", 2.5)
+        scheduler.add_adhoc(meeting, self.cfg)
+        stored = config.read_list(self.path).get(meeting.id)
+        self.assertEqual((stored.title, stored.link, stored.repeat), ("Board call", LINK, "once"))
+        self.assertEqual((stored.computer, stored.received_by), ("PC-A", "PC-A"))
+        self.assertEqual(stored.split_after_silence_minutes, 2.5)
+        self.assertLess(datetime.fromisoformat(stored.start), datetime.now())
+        self.assertEqual(self.state(meeting.id), ("done", "Done"))
+        self.assertEqual(self.tasks_of("PC-A"), [])
+        self.assertEqual(scheduler.refresh(self.cfg).new, [])  # looking at the list does not schedule it
+        self.assertEqual(self.tasks_of("PC-A"), [])
+
+    def test_a_recording_without_a_link_is_called_recording(self):
+        meeting = scheduler.adhoc_meeting("  ", "")
+        self.assertEqual((meeting.title, meeting.link), ("Recording", ""))
+        self.assertEqual(meeting.split_after_silence_minutes, None)  # it follows the general setting
+
+
+class PastRecordingTests(SharedListTests):
+    """Videos already in the recordings folder are added to the list as done lines, so that they can be uploaded."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root / "recordings"
+        self.folder.mkdir()
+        self.enterContext(mock.patch.object(recordings, "INDEX_FILE", self.root / "recordings.json"))
+        self.enterContext(mock.patch.object(config, "recordings_dir", return_value=self.folder))
+
+    def test_a_past_video_becomes_a_done_line_once_and_its_file_is_offered_for_upload(self):
+        file = self.folder / "2026-12-08 14-02 Weekly sync.mp4"
+        file.write_bytes(b"video")
+        found = recordings.unlisted(self.cfg, config.read_list(self.path).meetings, now=datetime(2026, 12, 9))
+        added = scheduler.add_past_recordings(found, self.cfg)
+        self.assertEqual(len(added), 1)
+        meeting = added[0]
+        self.assertEqual((meeting.title, meeting.link, meeting.repeat), ("Weekly sync", "", "once"))
+        self.assertEqual(self.state(meeting.id), ("done", "Done"))
+        self.assertEqual(self.tasks_of("PC-A"), [])  # it is over: nothing is scheduled with Windows
+        entry = recordings.find(meeting, self.cfg)
+        self.assertEqual(entry.path if entry else None, str(file))
+        self.assertEqual(recordings.unlisted(self.cfg, config.read_list(self.path).meetings,
+                                              now=datetime(2026, 12, 9)), [])  # no second line
+    def test_several_past_videos_are_added_newest_first(self):
+        older = self.folder / "2026-12-01 09-00 Old talk.m4a"
+        newer = self.folder / "2026-12-08 14-02 Weekly sync.mp4"
+        older.write_bytes(b"sound")
+        newer.write_bytes(b"video")
+        found = recordings.unlisted(self.cfg, [], now=datetime(2026, 12, 9))
+        added = scheduler.add_past_recordings(found, self.cfg)
+        self.assertEqual([meeting.title for meeting in added], ["Weekly sync", "Old talk"])
+        self.assertEqual(len(config.read_list(self.path).meetings), 2)
 
 
 class JoinTests(SharedListTests):

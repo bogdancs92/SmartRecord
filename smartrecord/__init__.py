@@ -1,3 +1,3 @@
 """SmartRecord: joins your online meetings on schedule and records them while people talk."""
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"

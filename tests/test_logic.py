@@ -425,33 +425,48 @@ class JoinAndRecordNowTests(unittest.TestCase):
     """The "Join & record now" button; with the Link field empty it records the conference that is already open."""
 
     @staticmethod
-    def press(link, title="", silence=5.0):
+    def press(link, title="", silence=5.0, default_silence=5.0):
         """Presses the button with these form values; returns what it started and what it showed."""
         from types import SimpleNamespace
 
         from smartrecord import gui
 
+        def in_background(job, then=None, on_error=None):
+            job()
+            if then is not None:
+                then(None)
+
         window = SimpleNamespace(
             link_var=mock.Mock(**{"get.return_value": f"  {link}  "}),  # spaces around the link are not part of it
             title_var=mock.Mock(**{"get.return_value": title}), _silence_minutes=lambda: silence,
+            _default_silence=lambda: default_silence, cfg={}, in_background=in_background,
+            _news=mock.Mock(), refresh=mock.Mock(),
             _warn_about=mock.Mock(), status_var=mock.Mock(), iconify=mock.Mock())
-        with mock.patch.object(gui, "launch") as launch, mock.patch.object(gui.messagebox, "showwarning") as warned:
+        window._after_adhoc = lambda meeting: gui.App._after_adhoc(window, meeting)
+        with mock.patch.object(gui, "launch") as launch, \
+                mock.patch.object(gui.scheduler, "add_adhoc") as add_adhoc, \
+                mock.patch.object(gui.messagebox, "showwarning") as warned:
             gui.App.record_link_now(window)
-        return SimpleNamespace(launch=launch, warned=warned, window=window)
+        return SimpleNamespace(launch=launch, warned=warned, window=window, add_adhoc=add_adhoc)
 
     def test_a_link_is_joined_and_recorded(self):
         result = self.press("https://zoom.us/j/123456789", "Weekly")
+        meeting = result.add_adhoc.call_args.args[0]
         result.launch.assert_called_once_with("record", "https://zoom.us/j/123456789", "--title", "Weekly",
-                                              "--silence", "5")
+                                              "--silence", "5", "--meeting-id", meeting.id)
+        result.add_adhoc.assert_called_once_with(meeting, {})  # its row: the recording can be uploaded from it
         result.window._warn_about.assert_called_once_with("https://zoom.us/j/123456789")
         result.window.iconify.assert_not_called()  # the meeting opens in front of this window by itself
+        result.window.refresh.assert_called_once_with()
 
     def test_a_link_without_a_title_is_called_meeting(self):
         self.assertEqual(self.press("https://zoom.us/j/123456789").launch.call_args.args[3], "Meeting")
 
     def test_without_a_link_the_open_conference_is_recorded(self):
         result = self.press("", silence=2.5)
-        result.launch.assert_called_once_with("record", "--title", "Recording", "--silence", "2.5")
+        meeting = result.add_adhoc.call_args.args[0]
+        result.launch.assert_called_once_with("record", "--title", "Recording", "--silence", "2.5",
+                                              "--meeting-id", meeting.id)
         result.warned.assert_not_called()  # nothing asks for a link or blocks
         result.window._warn_about.assert_not_called()  # there is no link to check
         result.window.iconify.assert_called_once_with()  # out of the way: the video shows the screen
@@ -471,6 +486,56 @@ class JoinAndRecordNowTests(unittest.TestCase):
             parsed = cli.build_parser().parse_args(list(self.press(link, "x").launch.call_args.args))
             self.assertEqual((parsed.command, parsed.link, parsed.title, parsed.silence),
                              ("record", link or None, "x", 5.0))
+
+
+class RemoveSelectedTests(unittest.TestCase):
+    """Removing an uploaded line also offers to delete the recording file that is no longer needed here."""
+
+    def press(self, uploaded="https://youtu.be/abc", answers=(True, True)):
+        from types import SimpleNamespace
+
+        from smartrecord import gui
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name, "2026-12-08 14-02 Weekly sync.mp4")
+        path.write_bytes(b"video")
+        meeting = Meeting("m-1", "Weekly sync", "", "2026-12-08T14:00", "once", youtube_url=uploaded)
+        entry = SimpleNamespace(path=str(path), youtube_url=uploaded, exists=lambda: True)
+
+        def in_background(job, then=None, on_error=None):
+            result = job()
+            if then is not None:
+                then(result)
+
+        window = SimpleNamespace(
+            _selected=lambda: meeting, _recordings={meeting.id: entry}, cfg={}, refresh=mock.Mock(),
+            _show_error=mock.Mock(), in_background=in_background)
+        window._remove = lambda chosen, file: gui.App._remove(window, chosen, file)
+        window._after_remove = lambda problem: gui.App._after_remove(window, problem)
+        with mock.patch.object(gui.scheduler, "remove_meeting") as remove, \
+                mock.patch.object(gui.messagebox, "askyesno", side_effect=answers) as ask, \
+                mock.patch.object(gui.messagebox, "showwarning") as warned:
+            gui.App.remove_selected(window)
+        return SimpleNamespace(ask=ask, remove=remove, warned=warned, path=path, window=window)
+
+    def test_an_uploaded_line_offers_to_delete_the_file_and_does_it(self):
+        result = self.press()
+        self.assertEqual(result.ask.call_count, 2)
+        self.assertIn(result.path.name, result.ask.call_args.args[1])  # the second question names the file
+        self.assertFalse(result.path.exists())
+        result.remove.assert_called_once_with("m-1", {})
+        result.window.refresh.assert_called_once_with()
+
+    def test_a_line_that_was_not_uploaded_keeps_its_file_without_asking(self):
+        result = self.press(uploaded="")
+        self.assertEqual(result.ask.call_count, 1)
+        self.assertTrue(result.path.exists())
+
+    def test_declining_the_deletion_keeps_the_file(self):
+        result = self.press(answers=(True, False))
+        self.assertEqual(result.ask.call_count, 2)
+        self.assertTrue(result.path.exists())
 
 
 class WhenDoneTests(unittest.TestCase):

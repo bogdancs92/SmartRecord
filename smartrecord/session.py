@@ -18,7 +18,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import activity, browser, config, links, tray, winutil
+from . import activity, browser, config, links, recordings, tray, winutil
 from .recorder import Recording, find_ffmpeg
 from .winaudio import SessionMeter, device_name
 
@@ -63,10 +63,12 @@ class Session:
     ICON_STATES = {"waiting": tray.WAITING, "in meeting, waiting for sound": tray.WAITING,
                    "recording": tray.RECORDING, "saving": tray.SAVING}
 
-    def __init__(self, cfg: dict, title: str, link: str | None = None, apps: set[str] | None = None):
+    def __init__(self, cfg: dict, title: str, link: str | None = None, apps: set[str] | None = None,
+                 meeting_id: str = ""):
         self.cfg = cfg
         self.title = title
         self.link = link
+        self.meeting_id = meeting_id  # a scheduled meeting: its saved recording is noted for the list's Upload button
         self.apps = {a.lower() for a in apps} if apps else None
         self.saved: list[Path] = []
         self.icon = tray.NO_ICON  # the notification-area icon, shown by run()
@@ -292,6 +294,12 @@ class Session:
         if path:
             self.saved.append(path)
             log.info("Saved: %s", path)
+            if self.meeting_id:
+                try:  # the window's Upload button finds this file through the meeting id
+                    recordings.register(self.meeting_id, path, self.title)
+                except OSError as exc:
+                    log.warning("Could not note the recording in %s (%s): it can still be uploaded by hand",
+                                recordings.INDEX_FILE.name, exc)
         return path is not None
 
 
