@@ -93,6 +93,18 @@ def client_config(cfg: dict) -> tuple[str, str]:
     return client_id, secret
 
 
+def token_from(data) -> Token | None:
+    """The token a JSON document holds (what youtube_token.json holds), or None when it is not one a computer could
+    use: without a refresh token it would stop working within the hour."""
+    if not isinstance(data, dict) or not isinstance(data.get("refresh_token"), str) or not data["refresh_token"].strip():
+        return None
+    values = {key: data[key] for key in Token.__dataclass_fields__ if key in data}
+    for key, value in values.items():
+        if not isinstance(value, (int, float) if key == "expires_at" else str) or isinstance(value, bool):
+            return None
+    return Token(**values)
+
+
 def load_token() -> Token:
     try:
         data = json.loads(config.YOUTUBE_TOKEN_FILE.read_text(encoding="utf-8"))

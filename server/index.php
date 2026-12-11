@@ -3,7 +3,9 @@ declare(strict_types=1);
 
 /*
  * The web page of the meeting list: the computers and what they are doing, the meetings, and a form to add, change
- * and delete meetings. It is one file, with no library and nothing loaded from elsewhere: the page talks to api.php
+ * and delete meetings; also the settings all the computers share (the YouTube client and the other settings, which a
+ * computer takes with "Pull from server"), and files: the list or the settings can be saved as a JSON file, and
+ * loaded from one. It is one file, with no library and nothing loaded from elsewhere: the page talks to api.php
  * (next to it) with the key that is typed once and kept in this browser until "Sign out".
  *
  * The page itself shows nothing private (the list only comes through api.php, which asks for the key). It sets a
@@ -114,7 +116,7 @@ section > h2 { margin-bottom: .75rem; }
   .actions { justify-content: flex-end; margin-left: 0; margin-right: -.625rem; }
 }
 
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 button { min-height: 2.5rem; padding: .375rem .875rem; border: 1px solid var(--field); border-radius: .375rem; background: var(--surface); cursor: pointer; transition: background-color .15s, border-color .15s; }
 button:hover { background: color-mix(in srgb, var(--ink) 6%, var(--surface)); }
 button:active { background: color-mix(in srgb, var(--ink) 12%, var(--surface)); }
@@ -137,10 +139,16 @@ a.quiet { border: 1px solid transparent; border-radius: .375rem; cursor: pointer
 label { display: grid; gap: .25rem; align-content: start; }
 .label-text { font-size: .875rem; font-weight: 600; }
 .label-text small { font-size: inherit; font-weight: 400; color: var(--muted); }
-input, select { width: 100%; min-height: 2.5rem; padding: .375rem .625rem; border: 1px solid var(--field); border-radius: .375rem; background: var(--surface); }
-input::placeholder { color: var(--muted); opacity: 1; }
-input:focus-visible, select:focus-visible { outline-offset: 0; border-color: var(--ring); }
+input, select, textarea { width: 100%; min-height: 2.5rem; padding: .375rem .625rem; border: 1px solid var(--field); border-radius: .375rem; background: var(--surface); }
+textarea { min-height: 8rem; font: .875rem/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace; resize: vertical; }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: 0; border-color: var(--ring); }
+input:disabled, select:disabled, textarea:disabled { opacity: .55; cursor: not-allowed; }
 .buttons { display: flex; flex-wrap: wrap; gap: .5rem; }
+.hint { font-size: .875rem; color: var(--muted); }
+.hint:empty { display: none; }
+.channel { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem 1rem; }
+.channel p { font-size: .875rem; }
 
 details { margin-top: 1rem; }
 summary { padding: .5rem 0; color: var(--muted); font-weight: 500; cursor: pointer; }
@@ -247,7 +255,58 @@ details[open] > summary { margin-bottom: .25rem; }
             <summary id="finished-title">Done</summary>
             <ul class="list" id="done"></ul>
           </details>
+
+          <details id="list-file">
+            <summary>Meeting list file</summary>
+            <div class="panel form">
+              <p class="hint wide">Save the list as a JSON file, or replace its meetings with those of a file saved before.</p>
+              <div class="confirm wide" id="load-confirm" hidden>
+                <p id="load-confirm-text"></p>
+                <div class="actions">
+                  <button type="button" class="solid-danger" data-action="list-load-yes" data-key="list-load-yes:">Replace the list</button>
+                  <button type="button" data-action="list-load-no" data-key="list-load-no:">Keep the list</button>
+                </div>
+              </div>
+              <p class="error wide" id="list-file-error" role="alert"></p>
+              <div class="buttons wide">
+                <button type="button" data-action="list-download" data-key="list-download:">Save file</button>
+                <button type="button" data-action="list-load" data-key="list-load:">Load file…</button>
+              </div>
+            </div>
+          </details>
         </section>
+
+        <section aria-labelledby="h-settings">
+          <h2 id="h-settings">Settings for all computers</h2>
+          <form class="panel form" id="settings-form" novalidate>
+            <p class="hint wide">Kept on this server, apart from the meeting list. On a PC, open SmartRecord, then Settings, then <strong>Pull from server…</strong> to take them. Whoever has the server key can read the YouTube secret and use the YouTube channel.</p>
+            <label>
+              <span class="label-text">YouTube client id</span>
+              <input name="client_id" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
+            </label>
+            <label>
+              <span class="label-text">YouTube client secret</span>
+              <input name="client_secret" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" disabled>
+            </label>
+            <div class="wide channel">
+              <p id="token-line"></p>
+              <button type="button" class="quiet danger" id="token-remove" data-action="token-remove" data-key="token-remove:" hidden disabled>Remove the channel</button>
+            </div>
+            <label class="wide">
+              <span class="label-text">Other settings <small>(JSON, as in config.json)</small></span>
+              <textarea name="json" rows="8" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder='{ "max_hours": 6, "sound_threshold": 0.02 }' disabled></textarea>
+            </label>
+            <p class="error wide" id="settings-error" role="alert"></p>
+            <p class="hint wide" id="settings-note" role="status"></p>
+            <div class="buttons wide">
+              <button type="submit" class="primary" id="settings-save" disabled>Save settings</button>
+              <button type="button" data-action="settings-load" data-key="settings-load:" disabled>Load file…</button>
+              <button type="button" data-action="settings-download" data-key="settings-download:" disabled>Save file</button>
+            </div>
+          </form>
+        </section>
+
+        <input type="file" id="file" accept=".json,application/json" hidden>
       </div>
     </div>
   </main>
@@ -269,6 +328,12 @@ const DOING = {waiting: 'waiting for the start of', recording: 'recording', savi
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const START = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+const NOT_SHARED = ['meeting_file', 'meeting_server_key'];        // where a computer finds the list: each keeps its own (as in api.php)
+const OWN_FOLDERS = ['recordings_dir', 'ffmpeg_path'];            // the folders of one computer: not taken from a file
+const YOUTUBE = ['youtube_client_id', 'youtube_client_secret'];   // two boxes of the form, not part of its JSON text
+const TOKEN = 'youtube_token';                                    // the channel connected on a PC (its youtube_token.json): not part of the JSON text either
+const TOKEN_FIELDS = ['access_token', 'refresh_token', 'scope', 'channel_id', 'channel_title', 'expires_at'];
+const MAX_FILE = 1048576;                                         // a settings or list file is far smaller than this
 
 const $ = id => document.getElementById(id);
 const pad = n => String(n).padStart(2, '0');
@@ -288,6 +353,11 @@ const state = {
   editing: '',                          // '' (no form), 'new', or the id of the meeting in the form
   confirming: '',                       // the id of the meeting that is asked "delete?"
   focus: '',                            // data-key of what takes the focus after the next render
+  settings: null,                       // {etag} of the settings of the computers as last read (null until they were)
+  token: null,                          // the YouTube channel in the settings form (a youtube_token.json), or null
+  dirty: false,                         // the settings form has changes that are not saved
+  loading: '',                          // what the file being chosen is for: 'settings' or 'list'
+  incoming: null,                       // the meeting list of a file, until the user says whether it replaces the list
 };
 let requests = 0, inflight = null, refreshTimer = 0, saidTimer = 0;
 
@@ -495,16 +565,16 @@ function normalise(data) {
   };
 }
 
-/** GET reads the list; POST replaces it (with the revision it was made on). Returns null when the list was changed in
- *  the meantime (412). */
-async function call(method, list, etag) {
-  const stamp = ++requests;
+/** One request about a document the server keeps: the meeting list, or the settings of the computers ('settings').
+ *  GET reads it; POST replaces it (with the revision it was made on). Returns {data, etag}, or null when the document was
+ *  changed in the meantime (412). */
+async function request(method, doc, content, etag) {
   const headers = {Accept: 'application/json', 'X-SmartRecord-Key': state.key};
   if (method === 'POST') Object.assign(headers, {'Content-Type': 'application/json', 'If-Match': etag});
   let res;
   try {
-    res = await fetch(API, {
-      method, headers, body: method === 'POST' ? JSON.stringify(list) : undefined,
+    res = await fetch(doc === 'settings' ? `${API}?doc=settings` : API, {
+      method, headers, body: method === 'POST' ? JSON.stringify(content) : undefined,
       cache: 'no-store', credentials: 'omit', redirect: 'error',
       signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
     });
@@ -514,14 +584,24 @@ async function call(method, list, etag) {
   let data = null;
   try { data = JSON.parse(await res.text()); } catch { /* not JSON: said below */ }
   if (res.ok) {
-    if (!isObject(data)) throw new Error('The server did not answer with a meeting list.');
-    return {list: normalise(data), etag: res.headers.get('ETag') || '', stamp};
+    if (!isObject(data)) throw new Error(`The server did not answer with ${doc === 'settings' ? 'settings' : 'a meeting list'}.`);
+    if (doc === 'settings' && Array.isArray(data.meetings) && Array.isArray(data.computers)) {  // an older api.php answers with the list
+      throw new Error('This server does not keep settings yet: upload the new api.php and index.php of the server folder.');
+    }
+    return {data, etag: res.headers.get('ETag') || ''};
   }
   if (res.status === 401) throw new Refused();
   if (res.status === 412) return null;
   const why = isObject(data) && typeof data.error === 'string' ? data.error : `the server answered ${res.status}`;
   const sentence = why.replace(/^[a-z](?=[a-z]* )/, letter => letter.toUpperCase()) + (/[.!?]$/.test(why) ? '' : '.');  // (not "Config.php")
   throw Object.assign(new Error(sentence), {status: res.status});
+}
+
+/** The meeting list: GET reads it; POST replaces it. Returns null when it was changed in the meantime. */
+async function call(method, list, etag) {
+  const stamp = ++requests;
+  const got = await request(method, 'list', list, etag);
+  return got && {list: normalise(got.data), etag: got.etag, stamp};
 }
 
 /** Takes what the server answered, unless an answer to a newer request was taken already. */
@@ -586,6 +666,7 @@ function signOut(message) {
   Object.assign(state, {key: '', list: null, etag: '', at: null, editing: '', confirming: ''});
   clearTimeout(refreshTimer);
   $('form').hidden = true;
+  forgetSettings();
   $('login-note').textContent = message || '';
   view('login');
   $('key').focus();
@@ -694,6 +775,281 @@ async function remove(id) {
   render();
 }
 
+// -- the settings of the computers, and files ---------------------------------------------------------------------
+
+/** The channel a youtube_token.json holds, as the program keeps it; null when a computer could not use it (without a
+ *  refresh token it would stop working within the hour). The same rules as youtube.token_from. */
+function tokenFrom(value) {
+  if (!isObject(value) || typeof value.refresh_token !== 'string' || !value.refresh_token.trim()) return null;
+  const token = {};
+  for (const name of TOKEN_FIELDS) {
+    if (!(name in value)) continue;
+    if (typeof value[name] !== (name === 'expires_at' ? 'number' : 'string')) return null;
+    token[name] = value[name];
+  }
+  return token;
+}
+
+const NO_REFRESH = 'This YouTube file has no refresh token, so a computer could not use it for more than an hour. On the PC, connect the channel again in SmartRecord (Settings), then load its youtube_token.json.';
+
+/** What a file holds that can go in the settings: the config.json of a computer, the client file of Google Cloud
+ *  (client_secret.json), or the youtube_token.json of a computer where a channel is connected. Throws an Error saying
+ *  why it cannot. `settings` is null when the file holds no settings other than YouTube's. */
+function readSettingsFile(data) {
+  const none = {settings: null, id: '', secret: '', token: null, left: []};
+  if (!isObject(data)) throw new Error('This file does not hold settings: it should be a JSON object.');
+  if (Array.isArray(data.meetings) && Array.isArray(data.computers)) {
+    throw new Error('This file is a meeting list, not settings. Load it under “Meeting list file”.');
+  }
+  const google = [data.installed, data.web].find(isObject);
+  if (google) {
+    if (typeof google.client_id !== 'string' || typeof google.client_secret !== 'string') {
+      throw new Error('This looks like the client file of Google Cloud, but it has no client_id and client_secret.');
+    }
+    return {...none, id: google.client_id, secret: google.client_secret};
+  }
+  if (typeof data.refresh_token === 'string' || typeof data.access_token === 'string') {  // the file of a connected channel
+    const token = tokenFrom(data);
+    if (!token) throw new Error(NO_REFRESH);
+    return {...none, token};
+  }
+  const settings = {}, left = [];
+  for (const [name, value] of Object.entries(data)) {
+    if (YOUTUBE.includes(name) || name === TOKEN) continue;
+    if (NOT_SHARED.includes(name) || OWN_FOLDERS.includes(name)) left.push(name);
+    else settings[name] = value;
+  }
+  const token = TOKEN in data ? tokenFrom(data[TOKEN]) : null;
+  if (TOKEN in data && !token) throw new Error(NO_REFRESH);
+  const text = name => typeof data[name] === 'string' ? data[name] : '';
+  return {settings, id: text('youtube_client_id'), secret: text('youtube_client_secret'), token, left};
+}
+
+/** The document the server keeps, from what the form says: its JSON text, the two YouTube boxes and the channel (or
+ *  null). Throws an Error saying what is wrong with it. */
+function settingsDocument(text, id, secret, token) {
+  let data = {};
+  if (text.trim()) {
+    try { data = JSON.parse(text); } catch (err) { throw new Error(`The settings are not valid JSON: ${err.message}.`); }
+    if (!isObject(data)) throw new Error('The settings must be a JSON object: {"name": value, ...}.');
+  }
+  for (const name of Object.keys(data)) {
+    if (NOT_SHARED.includes(name)) throw new Error(`“${name}” says where a computer finds the list: each computer keeps its own. Take it out.`);
+    if (YOUTUBE.includes(name)) throw new Error(`Put “${name}” in its own box above, not in the JSON.`);
+    if (name === TOKEN) throw new Error('The YouTube channel does not go in the JSON: load its youtube_token.json with “Load file…”.');
+  }
+  if (id.trim()) data.youtube_client_id = id.trim();
+  if (secret.trim()) data.youtube_client_secret = secret.trim();
+  if (token) data[TOKEN] = token;
+  return data;
+}
+
+/** The parts of a document the form shows: the YouTube boxes, the channel (or null), and the JSON text of the other
+ *  settings. */
+function splitSettings(doc) {
+  const {youtube_client_id: id, youtube_client_secret: secret, [TOKEN]: channel, ...rest} = doc;
+  return {id: typeof id === 'string' ? id : '', secret: typeof secret === 'string' ? secret : '', token: tokenFrom(channel),
+    text: Object.keys(rest).length ? JSON.stringify(rest, null, 2) : ''};
+}
+
+/** The meeting list a file holds. Throws an Error saying why a file is not one. */
+function readListFile(data) {
+  if (!isObject(data) || !Array.isArray(data.meetings)) {
+    throw new Error('This file is not a meeting list. Settings are loaded under “Settings for all computers”.');
+  }
+  if (!data.meetings.every(m => isObject(m) && typeof m.id === 'string' && m.id)) {
+    throw new Error('Some meetings of this file have no id: it is not a list that SmartRecord saved.');
+  }
+  return {computers: Array.isArray(data.computers) ? data.computers.map(String) : [], meetings: data.meetings};
+}
+
+const settingsForm = $('settings-form');
+const inputs = settingsForm.elements;
+const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+
+function showChannel() {
+  const token = state.token;
+  $('token-line').textContent = token
+    ? `YouTube channel kept here: ${token.channel_title || token.channel_id || 'not named'}. A PC that pulls the settings is connected to it.`
+    : 'No YouTube channel is kept here. Load a youtube_token.json to connect the other PCs to the same channel.';
+  $('token-line').classList.toggle('muted', !token);
+  $('token-remove').hidden = !token;
+}
+
+function fillSettings(doc) {
+  const {id, secret, text, token} = splitSettings(doc);
+  inputs.client_id.value = id;
+  inputs.client_secret.value = secret;
+  inputs.json.value = text;
+  state.token = token;
+  state.dirty = false;
+  showChannel();
+}
+
+/** What is kept of the settings in this page (the secret and the channel included) is gone once the person signs out. */
+function forgetSettings() {
+  settingsForm.reset();
+  for (const control of inputs) control.disabled = true;
+  Object.assign(state, {settings: null, token: null, dirty: false, loading: '', incoming: null});
+  showChannel();
+  $('load-confirm').hidden = true;
+  for (const id of ['settings-error', 'settings-note', 'list-file-error']) $(id).textContent = '';
+}
+
+/** Reads the settings of the computers into the form. A form with changes that are not saved is left as it is. */
+async function loadSettings(explicit) {
+  if (state.dirty) {
+    if (explicit) $('settings-note').textContent = 'The settings were not read again: the form has changes that are not saved.';
+    return;
+  }
+  await guard(async () => {
+    const got = await request('GET', 'settings');
+    state.settings = {etag: got.etag};
+    fillSettings(got.data);
+    for (const control of inputs) control.disabled = false;
+    $('settings-error').textContent = '';
+    $('settings-note').textContent = '';
+  }, message => { $('settings-error').textContent = message; });
+}
+
+async function saveSettings(doc) {
+  const got = await request('POST', 'settings', doc, state.settings.etag);
+  if (!got) {  // changed in the meantime: what is on the server is shown, and nothing is lost without saying so
+    state.dirty = false;
+    await loadSettings(true);
+    throw new Error('The settings were changed on the server in the meantime (in another browser?). They are shown again: check them and save again.');
+  }
+  state.settings = {etag: got.etag};
+  fillSettings(got.data);
+}
+
+function download(name, data) {
+  const url = URL.createObjectURL(new Blob([`${JSON.stringify(data, null, 2)}\n`], {type: 'application/json'}));
+  const link = h('a', {href: url, download: name});
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function downloadSettings() {
+  $('settings-error').textContent = '';
+  try {
+    download(`smartrecord-settings-${today()}.json`, settingsDocument(inputs.json.value, inputs.client_id.value, inputs.client_secret.value, state.token));
+    $('settings-note').textContent = 'The file holds the YouTube secret and channel as they are: keep it private.';
+  } catch (err) {
+    $('settings-error').textContent = err.message;
+  }
+}
+
+async function readJson(file) {
+  if (file.size > MAX_FILE) throw new Error(`“${file.name}” is too big to be settings or a meeting list.`);
+  try {
+    return JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+  } catch (err) {
+    throw new Error(`“${file.name}” is not valid JSON: ${err.message}.`);
+  }
+}
+
+/** Puts what a settings file holds in the form (nothing is kept on the server until Save settings). Returns what it
+ *  took, in a sentence. */
+function takeSettingsFile(name, found) {
+  const took = [];
+  if (found.settings) {
+    inputs.json.value = Object.keys(found.settings).length ? JSON.stringify(found.settings, null, 2) : '';
+    took.push(`Loaded ${plural(Object.keys(found.settings).length, 'setting')} from “${name}”.`);
+  }
+  if (found.id || found.secret) {
+    if (found.id) inputs.client_id.value = found.id;
+    if (found.secret) inputs.client_secret.value = found.secret;
+    took.push(`Took the YouTube client from “${name}”.`);
+  }
+  if (found.token) {
+    state.token = found.token;
+    showChannel();
+    took.push(`Took the YouTube channel from “${name}”.`);
+  }
+  if (found.left.length) took.push(`Left out, because they belong to one computer: ${found.left.join(', ')}.`);
+  state.dirty = true;
+  return took.join(' ') || `“${name}” holds no settings.`;
+}
+
+function offerList(name, found) {
+  state.incoming = found;
+  $('load-confirm-text').textContent = `Replace the ${plural(state.list.meetings.length, 'meeting')} of the list with the ${plural(found.meetings.length, 'meeting')} of “${name}”? `
+    + 'This cannot be undone: choose Save file first to keep the list as it is.';
+  $('load-confirm').hidden = false;
+  focusKey('list-load-no:');
+}
+
+function dropIncoming() {
+  state.incoming = null;
+  $('load-confirm').hidden = true;
+  focusKey('list-load:');
+}
+
+async function replaceList(control) {
+  const found = state.incoming;
+  if (!found) return;
+  control.disabled = true;
+  const done = await guard(() => update(list => {
+    for (const name of found.computers) {
+      if (!list.computers.some(known => sameComputer(known, name))) list.computers.push(name);
+    }
+    list.meetings = found.meetings;
+  }), message => { $('list-file-error').textContent = message; });
+  control.disabled = false;
+  if (!done) return;
+  dropIncoming();
+  say('The list was replaced');
+}
+
+function chooseFile(kind) {
+  state.loading = kind;
+  $('file').multiple = kind === 'settings';  // the config, the client and the channel can be chosen together
+  $('file').click();
+}
+
+$('file').addEventListener('change', async event => {
+  const input = event.target, files = [...input.files], kind = state.loading;
+  input.value = '';  // the same file can be chosen again
+  state.loading = '';
+  if (!files.length || !state.list) return;
+  const problem = $(kind === 'settings' ? 'settings-error' : 'list-file-error');
+  problem.textContent = '';
+  if (kind === 'list') {
+    try { offerList(files[0].name, readListFile(await readJson(files[0]))); } catch (err) { problem.textContent = err.message; }
+    return;
+  }
+  const took = [], wrong = [];
+  for (const file of files) {
+    try { took.push(takeSettingsFile(file.name, readSettingsFile(await readJson(file)))); } catch (err) { wrong.push(err.message); }
+  }
+  if (took.length) $('settings-note').textContent = `${took.join(' ')} Check them, then choose Save settings.`;
+  problem.textContent = wrong.join(' ');
+});
+
+settingsForm.addEventListener('input', () => {
+  state.dirty = true;
+  $('settings-note').textContent = '';
+});
+
+settingsForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const problem = $('settings-error'), submit = $('settings-save'), label = submit.textContent;
+  problem.textContent = '';
+  $('settings-note').textContent = '';
+  let doc;
+  try { doc = settingsDocument(inputs.json.value, inputs.client_id.value, inputs.client_secret.value, state.token); } catch (err) { problem.textContent = err.message; return; }
+  submit.disabled = true;
+  submit.textContent = 'Saving…';
+  const saved = await guard(() => saveSettings(doc), message => { problem.textContent = message; });
+  submit.disabled = false;
+  submit.textContent = label;
+  if (saved) $('settings-note').textContent = 'Saved.';
+});
+
 // -- what the person does -----------------------------------------------------------------------------------------
 
 document.addEventListener('click', event => {
@@ -706,8 +1062,21 @@ document.addEventListener('click', event => {
   else if (action === 'delete') { state.confirming = id; state.focus = `delete-no:${id}`; render(); }
   else if (action === 'delete-no') { state.confirming = ''; state.focus = `delete:${id}`; render(); }
   else if (action === 'delete-yes') remove(id);
-  else if (action === 'refresh') refresh();
+  else if (action === 'refresh') refresh().then(() => { if (state.list) loadSettings(true); });
   else if (action === 'sign-out') { $('key').value = ''; signOut(''); }
+  else if (action === 'settings-load') chooseFile('settings');
+  else if (action === 'settings-download') downloadSettings();
+  else if (action === 'token-remove') {
+    state.token = null;
+    state.dirty = true;
+    $('settings-note').textContent = '';
+    showChannel();
+    focusKey('settings-load:');
+  }
+  else if (action === 'list-load') chooseFile('list');
+  else if (action === 'list-download') { if (state.list) download(`smartrecord-meetings-${today()}.json`, state.list); }
+  else if (action === 'list-load-yes') replaceList(control);
+  else if (action === 'list-load-no') dropIncoming();
 });
 
 form.addEventListener('keydown', event => {  // (Escape also closes the list of a choice: that is not for the form)
@@ -738,15 +1107,16 @@ $('login-form').addEventListener('submit', async event => {
   state.key = $('key').value.trim();
   $('login-note').textContent = '';
   await refresh();
-  if (state.list) { store.set(KEY, state.key); $('key').value = ''; }
+  if (state.list) { store.set(KEY, state.key); $('key').value = ''; loadSettings(); }
 });
 
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && state.list && Date.now() - state.at > 5000) refresh();
 });
 
+showChannel();
 if (state.key) view('app');
-refresh();
+refresh().then(() => { if (state.list) loadSettings(); });
 })();
 </script>
 </body>

@@ -101,7 +101,9 @@ Open **SmartRecord** from the Start menu (from the source code: double-click **`
   and the line stay until you remove them. See
   [Upload recordings to YouTube](#upload-recordings-to-youtube).
 - **Settings**: chooses the file that holds the meeting list (see below) and **how meetings open** (as before,
-  in Google Chrome, or in SmartRecord's own browser); *Other settings* opens `config.json`.
+  in Google Chrome, or in SmartRecord's own browser); *Other settings* opens `config.json`; **Pull from server...**
+  takes the settings and the YouTube channel that a server keeps for all the computers (it shows what would change,
+  and asks first): see [Settings and YouTube for all computers](#settings-and-youtube-for-all-computers).
 - **Selected meeting is recorded by ... Change**: gives the selected meeting to another computer. **Remove
   selected** deletes it from the list for every computer. **Refresh** looks at the list now (it is also looked at
   every minute).
@@ -117,6 +119,7 @@ SmartRecord add "https://zoom.us/j/..." --at "2026-12-08 14:00" --title "Weekly 
 SmartRecord list
 SmartRecord assign weekly-sync-3f2a1b OFFICE-PC
 SmartRecord refresh
+SmartRecord pull
 SmartRecord remove weekly-sync-3f2a1b
 SmartRecord add "https://zoom.us/j/..." --at "2026-12-08 14:00" --title "Long talk" --silence 10
 SmartRecord record "https://zoom.us/j/..." --title "Ad-hoc call"
@@ -225,6 +228,22 @@ with a key of your own, and enter the address and the key in **Settings** on eac
 works the same. The key is the only lock: an address that sends 10 different wrong keys within 15 minutes is refused
 for the next 15 minutes. The steps, the API and what was tested: [server\README.md](server/README.md).
 
+### Settings and YouTube for all computers
+
+The same server keeps the **settings the computers have in common**. In its web page, *Settings for all computers* takes
+a PC's `config.json`, the `client_secret.json` of your Google Cloud client and the `youtube_token.json` of the connected
+channel (or you type them in), and the page can also **load or save the meeting list as a JSON file**. To set up
+another PC: enter the server address and key in its **Settings**, then click **Pull from server...** (or run
+`SmartRecord pull`). It shows what would change (a secret only as "(set)", a channel by its name), and asks; nothing
+changes on a PC that does not ask.
+
+- Not moved: `meeting_file` and `meeting_server_key` (where this PC finds the list), and, when a `config.json` is loaded
+  in the page, the folders of that PC (`recordings_dir`, `ffmpeg_path`). A setting that this version does not know, or
+  whose value is not of the kind it takes, is left out and listed as *Not taken*.
+- The channel is on the server only if you loaded a `youtube_token.json` there. **Whoever has the server key can read
+  the YouTube client secret and use that channel** (upload, and read its name): keep the key private and use HTTPS.
+  Details, and how to forget the channel: [server\README.md](server/README.md#settings-for-all-computers).
+
 ## Upload recordings to YouTube
 
 A meeting that is **over** (the list says **Done**) and whose recording file is on this computer gets an
@@ -263,7 +282,9 @@ network glitch is retried); it is never started automatically.
 ## Settings (`config.json`)
 
 The **Settings** button of the window chooses the meeting list (a file, or a server with its key). Its *Other settings*
-button opens the file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
+button opens the file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`). With the list on a server,
+**Pull from server...** fills these settings (and the YouTube channel) from what the server keeps for all the computers:
+[Settings and YouTube for all computers](#settings-and-youtube-for-all-computers).
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -342,6 +363,11 @@ button opens the file (installed program: `%LOCALAPPDATA%\SmartRecord\config.jso
   Settings* or *the server cannot be reached* ([server\README.md](server/README.md) lists them). Nothing is changed
   while the list cannot be read, and recordings still use this PC's copies. Fix the file or the connection, then
   click **Refresh**.
+- **"Pull from server..." says the list is not on a server**: put the address of a SmartRecord server (`https://...`) and
+  its key in **Settings** first. *The server does not keep settings for the computers: it is older than this program*:
+  upload the new `api.php` and `index.php` of `server\` (`config.php` and `data\` stay). *This computer already has
+  the settings of the server* (`SmartRecord pull`: *Nothing to change on this computer*) is not a problem: nothing
+  is different.
 - **A dot stays orange**: the computer chosen for that meeting has not looked at the list yet. SmartRecord must be
   open on it (it can be minimized). If the Status column names a problem (for example *Access is denied*), that is
   what Windows answered on that computer when it tried to schedule the meeting.
@@ -394,8 +420,9 @@ smartrecord\         the program (Python): session.py (logic), recorder.py (ffmp
                      browser.py (full-screen browser windows), youtube.py (OAuth + resumable upload),
                      recordings.py (which file belongs to a meeting), gui.py, cli.py
 browser\             temporary data of a browser window, deleted at the end of each session (not in git)
-server\              the meeting list on a web host (PHP, for o2switch): api.php (what SmartRecord talks to), index.php
-                     (the web page), config.sample.php; it is uploaded to the host, not installed (server\README.md)
+server\              the meeting list and the common settings on a web host (PHP, for o2switch): api.php (what SmartRecord
+                     talks to), index.php (the web page), config.sample.php; it is uploaded to the host, not installed
+                     (server\README.md)
 packaging\           PyInstaller recipe, Inno Setup script, icon generator, notices (used by build.bat)
 tests\               unit tests: .venv\Scripts\python -m unittest discover -s tests -t .
                      (the tests of server\ need PHP, those of its page also Node.js: without them they are skipped)

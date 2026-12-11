@@ -59,7 +59,7 @@ def _start_list_from(old_cfg: dict, new_cfg: dict) -> int:
                                f"{exc}") from None
 
 
-def keep_on_desktop(window: tk.Tk) -> None:
+def keep_on_desktop(window: tk.Tk | tk.Toplevel) -> None:
     """Puts the whole window on the desktop: inside the desktop area of its screen, which is the screen without the
     taskbar. Some PCs open it with its bottom (the buttons) under the taskbar. A window bigger than that area is made
     smaller, and its minimum size with it."""
@@ -79,6 +79,57 @@ def keep_on_desktop(window: tk.Tk) -> None:
     x = min(max(x0, left), right - width - border_w)
     y = min(max(y0, top), bottom - height - border_h)
     window.geometry(f"{width}x{height}+{x}+{y}")
+
+
+class ScrollFrame(ttk.Frame):
+    """Put the widgets in `body`. The frame is as tall as they are (see `fit`); in a window that is smaller than that,
+    the rest is reached with the scrollbar, which is only there when it is needed, or with the mouse wheel."""
+
+    def __init__(self, parent: tk.Misc, unit: int) -> None:
+        """`unit`: how many pixels one step of the scrollbar arrows and one click of the mouse wheel moves."""
+        super().__init__(parent)
+        background = ttk.Style(self).lookup("TFrame", "background") or self.winfo_toplevel().cget("background")
+        self.canvas = tk.Canvas(self, background=background, borderwidth=0, highlightthickness=0, yscrollincrement=unit,
+                                yscrollcommand=self._scrolled)
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.body = ttk.Frame(self.canvas)
+        self._item = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.canvas.grid(row=0, column=0, columnspan=2, sticky="nsew")  # over the scrollbar's place too, while it is off
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self.scrollbar.grid_remove()
+        self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(self._item, width=event.width))
+        self.body.bind("<Configure>",
+                       lambda event: self.canvas.configure(scrollregion=(0, 0, event.width, event.height)))
+        self.winfo_toplevel().bind("<MouseWheel>", self.scroll_with_wheel, add="+")  # wherever the pointer is
+        self.scrollbar.bind("<MouseWheel>", self.scroll_with_wheel)
+
+    def fit(self) -> None:
+        """Asks for the size of what is in `body`: call it once the widgets are in, so that the window opens as big as
+        they are, and wide enough for the scrollbar too. (A window cannot be bigger than the screen: keep_on_desktop
+        makes it smaller, and then it scrolls.)"""
+        self.update_idletasks()
+        self.canvas.configure(width=self.body.winfo_reqwidth() + self.scrollbar.winfo_reqwidth(),
+                              height=self.body.winfo_reqheight())
+
+    def _scrolled(self, first: str, last: str) -> None:
+        needed = float(first) > 0.0 or float(last) < 1.0  # not all of it is in view
+        if needed:
+            self.scrollbar.grid()
+        else:
+            self.scrollbar.grid_remove()
+        self.canvas.grid_configure(columnspan=1 if needed else 2)
+        self.scrollbar.set(first, last)
+
+    def scroll_with_wheel(self, event: tk.Event) -> str:
+        """Scrolls one way or the other. It returns "break" so that a widget with a wheel binding of its own does not
+        use the wheel as well: bind this to a combobox, or the wheel changes its value."""
+        first, last = self.canvas.yview()
+        if first > 0.0 or last < 1.0:
+            # One click of the wheel is 120 and moves 3 steps; a touchpad gives smaller numbers, many times.
+            self.canvas.yview_scroll(round(-event.delta / 40) or (-1 if event.delta > 0 else 1), "units")
+        return "break"
 
 
 class App(tk.Tk):
@@ -820,10 +871,12 @@ class SettingsWindow(tk.Toplevel):
         if ICON.exists():
             self.iconbitmap(default=str(ICON))
         self.transient(app)
+        scroll = ScrollFrame(self, unit=app.px(20))  # on a small screen all of this does not fit: it scrolls
+        body = scroll.body
         self.file = tk.StringVar(value=app.cfg.get("meeting_file", ""))
         self.server_key = tk.StringVar(value=app.cfg.get("meeting_server_key", ""))
-        box = ttk.LabelFrame(self, text=" Meeting list ", padding=10)
-        box.pack(fill="both", expand=True, padx=12, pady=(12, 6))
+        box = ttk.LabelFrame(body, text=" Meeting list ", padding=10)
+        box.pack(fill="x", padx=12, pady=(12, 6))
         box.columnconfigure(1, weight=1)
         ttk.Label(box, text="File or server address").grid(row=0, column=0, sticky="w", padx=(0, 8))
         entry = ttk.Entry(box, textvariable=self.file, width=64)
@@ -853,7 +906,7 @@ class SettingsWindow(tk.Toplevel):
             row=3, column=0, columnspan=2, sticky="w", pady=(10, 0))
 
         self.browser = tk.StringVar(value=browser.mode(app.cfg))
-        choices = ttk.LabelFrame(self, text=" Open meetings with ", padding=10)
+        choices = ttk.LabelFrame(body, text=" Open meetings with ", padding=10)
         choices.pack(fill="x", padx=12, pady=6)
         for value, label, detail in BROWSER_CHOICES:
             ttk.Radiobutton(choices, text=label, value=value, variable=self.browser).pack(anchor="w")
@@ -864,7 +917,7 @@ class SettingsWindow(tk.Toplevel):
             ttk.Label(choices, text=unusable, foreground="#b45f06", wraplength=self.app.px(620),
                       justify="left").pack(anchor="w")
 
-        youtube_box = ttk.LabelFrame(self, text=" Upload to YouTube ", padding=10)
+        youtube_box = ttk.LabelFrame(body, text=" Upload to YouTube ", padding=10)
         youtube_box.pack(fill="x", padx=12, pady=6)
         youtube_box.columnconfigure(1, weight=1)
         self.youtube_id = tk.StringVar(value=app.cfg.get("youtube_client_id", ""))
@@ -876,8 +929,10 @@ class SettingsWindow(tk.Toplevel):
         ttk.Entry(youtube_box, textvariable=self.youtube_secret, width=48, show="\u2022").grid(
             row=1, column=1, sticky="ew", pady=2)
         ttk.Label(youtube_box, text="Uploaded videos are").grid(row=2, column=0, sticky="w", padx=(0, 8))
-        ttk.Combobox(youtube_box, textvariable=self.youtube_privacy, values=list(config.YOUTUBE_PRIVACY),
-                     state="readonly", width=10).grid(row=2, column=1, sticky="w", pady=2)
+        privacy = ttk.Combobox(youtube_box, textvariable=self.youtube_privacy, values=list(config.YOUTUBE_PRIVACY),
+                               state="readonly", width=10)
+        privacy.grid(row=2, column=1, sticky="w", pady=2)
+        privacy.bind("<MouseWheel>", scroll.scroll_with_wheel)  # the wheel scrolls the window, it does not change this
         self.youtube_status = tk.StringVar(value=youtube.connection_text())
         ttk.Label(youtube_box, textvariable=self.youtube_status, foreground="#1a73e8").grid(
             row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
@@ -896,10 +951,64 @@ class SettingsWindow(tk.Toplevel):
         self._connect_result: list = []
 
         footer = ttk.Frame(self, padding=(12, 0, 12, 12))
-        footer.pack(fill="x")
         ttk.Button(footer, text="Other settings (config.json)", command=app.open_config_file).pack(side="left")
+        self.pull_button = ttk.Button(footer, text="Pull from server...", command=self.pull_settings)
+        self.pull_button.pack(side="left", padx=6)
         ttk.Button(footer, text="Save", command=self.save).pack(side="right")
         ttk.Button(footer, text="Cancel", command=self.destroy).pack(side="right", padx=6)
+        # The buttons are placed first: in a window smaller than all of it, the settings above give way and the buttons
+        # stay, so Save is always in reach.
+        footer.pack(side="bottom", fill="x")
+        scroll.pack(fill="both", expand=True)
+        scroll.fit()
+        keep_on_desktop(self)  # not taller than the desktop
+
+    def pull_settings(self) -> None:
+        """Asks the server for the settings it keeps for all the computers (the address and key typed above are used,
+        saved or not), then offers to take them."""
+        cfg = {**config.load_config(), "meeting_file": self._address(), "meeting_server_key": self.server_key.get().strip()}
+        self.pull_button.configure(state="disabled")
+        self.app.in_background(functools.partial(config.fetch_pull, cfg), self._offer_pull, self._pull_failed)
+
+    def _pull_failed(self, text: str) -> None:
+        if self.winfo_exists():
+            self.pull_button.configure(state="normal")
+            messagebox.showerror("SmartRecord", f"The settings of the server could not be taken: {text}", parent=self)
+
+    def _offer_pull(self, pull: config.Pull) -> None:
+        if not self.winfo_exists():
+            return
+        self.pull_button.configure(state="normal")
+        if pull.empty:
+            messagebox.showinfo("SmartRecord", "The server keeps no settings for the computers yet.\n\nAdd them in its "
+                                "web page, under \"Settings for all computers\".", parent=self)
+            return
+        lines = "\n".join(config.describe_pull(pull))
+        if not pull.changes:
+            messagebox.showinfo("SmartRecord", f"This computer already has the settings of the server.\n\n{lines}",
+                                parent=self)
+            return
+        if not messagebox.askokcancel("SmartRecord", f"Take these settings from the server?\n\n{lines}", parent=self):
+            return
+        try:
+            saved = config.apply_pull(pull)
+        except OSError as exc:
+            messagebox.showerror("SmartRecord", f"The settings could not be saved: {exc}", parent=self)
+            return
+        self.app.cfg = saved
+        # Only what was taken is shown again: what is typed in the window and was not taken is still to be saved.
+        if "meeting_browser" in pull.changes:
+            self.browser.set(browser.mode(saved))
+        for name, var in (("youtube_client_id", self.youtube_id), ("youtube_client_secret", self.youtube_secret),
+                          ("youtube_privacy", self.youtube_privacy)):
+            if name in pull.changes:
+                var.set(saved[name])
+        if config.YOUTUBE_TOKEN_SETTING in pull.changes:  # the channel of the server is connected here now
+            self.youtube_status.set(youtube.connection_text())
+        text = f"Took {len(pull.changes)} setting(s) from the server."
+        if (self._address(), self.server_key.get().strip()) != (saved["meeting_file"], saved["meeting_server_key"]):
+            text += "\n\nClick Save to keep the server address and key you typed as well."
+        messagebox.showinfo("SmartRecord", text, parent=self)
 
     @staticmethod
     def _unusable_here() -> str:
@@ -979,8 +1088,12 @@ class SettingsWindow(tk.Toplevel):
         youtube.disconnect()
         self.youtube_status.set(youtube.connection_text())
 
+    def _address(self) -> str:
+        """What is typed as the file or the address of the server."""
+        return self.file.get().strip().strip('"').strip()
+
     def save(self) -> None:
-        text = self.file.get().strip().strip('"').strip()
+        text = self._address()
         cfg = config.load_config()
         new_cfg = {**cfg, "meeting_file": text, "meeting_server_key": self.server_key.get().strip(),
                    "meeting_browser": self.browser.get(),

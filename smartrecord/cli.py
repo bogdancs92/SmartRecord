@@ -211,6 +211,22 @@ def cmd_unschedule(args, cfg) -> int:
     return 0
 
 
+def cmd_pull(args, cfg) -> int:
+    """Takes the settings the server keeps for all the computers (what the window's "Pull from server" does)."""
+    pull = config.fetch_pull(cfg)
+    if pull.empty:
+        print("The server keeps no settings for the computers yet: add them in its web page.")
+        return 0
+    for line in config.describe_pull(pull):
+        print(line)
+    if not pull.changes:
+        print("Nothing to change on this computer.")
+        return 0
+    config.apply_pull(pull)
+    print(f"Took {len(pull.changes)} setting(s) from the server, into {config.CONFIG_FILE}.")
+    return 0
+
+
 def cmd_gui(args, cfg) -> int:
     from .gui import run
 
@@ -221,7 +237,7 @@ def cmd_gui(args, cfg) -> int:
 COMMANDS = {
     "gui": cmd_gui, "add": cmd_add, "list": cmd_list, "remove": cmd_remove, "assign": cmd_assign,
     "refresh": cmd_refresh, "join": cmd_join, "record": cmd_record, "stop": cmd_stop, "meter": cmd_meter,
-    "doctor": cmd_doctor, "sync": cmd_sync, "unschedule": cmd_unschedule, "browse": cmd_browse,
+    "doctor": cmd_doctor, "sync": cmd_sync, "unschedule": cmd_unschedule, "browse": cmd_browse, "pull": cmd_pull,
 }
 
 
@@ -256,6 +272,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("id")
     p.add_argument("computer", help="a computer that uses the list (see `list`)")
     command("refresh", "look at the meeting list now and schedule what is assigned to this computer")
+    command("pull", "take the settings the server keeps for all the computers (the YouTube client, the recording "
+                    "options...) into this computer's config.json")
     p = command("join", "join and record a meeting now (used by Task Scheduler)")
     p.add_argument("id")
     p = command("record", "join a link now and record it; without a link, record the meeting you are in")

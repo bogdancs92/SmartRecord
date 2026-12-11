@@ -13,6 +13,10 @@ Instead of a file, "meeting_file" can be the address of a SmartRecord server (se
 a web page to see and edit it. The key the server asks for is in "meeting_server_key". Nothing else changes: the list
 is read and changed in the same way (read_list, update_list); only where it is kept differs (see ServerList).
 
+The same server can also keep the settings the computers have in common (the YouTube client, the recording options...),
+in a second document that is never read with the list. A computer takes them when the user asks (fetch_pull, then
+apply_pull); the server never changes a computer's settings by itself.
+
 A computer that runs a recording session, started by a meeting or by hand, also writes what it is doing ("activity":
 waiting for the start, recording...) so that the other computers can see it (activity.py).
 
@@ -68,6 +72,9 @@ LOCK_STALE_SECONDS = 120  # a lock this old was left by a computer that stopped 
 SERVER_TIMEOUT_SECONDS = 10  # how long a request to the server waits for its answer
 SERVER_TRIES = 8  # how often a change is made again because another computer changed the list at the same moment
 SERVER_ADDRESS = re.compile(r"^https?://", re.IGNORECASE)
+# The settings that say where THIS computer finds the list: the server does not keep them for the others (the same
+# names are in server/api.php, and a test checks that the two lists are the same).
+NOT_SHARED = ("meeting_file", "meeting_server_key")
 
 # Every setting is documented in README.md.
 DEFAULT_CONFIG: dict = {
@@ -521,9 +528,22 @@ class ServerList:
             raise ListError(f"the server did not answer with a meeting list ({exc}): is that the address of a "
                             "SmartRecord server?") from exc
 
-    def _ask(self, method: str, content: dict | None = None, revision: str = "") -> tuple[dict, str]:
-        """One request to the server. Returns the JSON it answered and the revision of the list (its ETag). Raises
-        _Conflict when a change was refused because the list had changed, and ListError for anything else."""
+    def read_settings(self) -> dict:
+        """The settings the server keeps for all the computers (none yet = an empty dict). Raises ListError when they
+        cannot be read, or when the server is older than this program: it then answers with the meeting list."""
+        data = self._ask("GET", doc="settings")[0]
+        if not isinstance(data, dict):
+            raise ListError("the server did not answer with settings: is that the address of a SmartRecord server?")
+        if "meetings" in data and "computers" in data:  # an older api.php answers with the list, whatever is asked
+            raise ListError("the server does not keep settings for the computers: it is older than this program. "
+                            "Upload the new api.php and index.php of the server/ folder, then try again")
+        return data
+
+    def _ask(self, method: str, content: dict | None = None, revision: str = "",
+             doc: str = "list") -> tuple[dict, str]:
+        """One request to the server, about the meeting list ("list") or about the settings of the computers
+        ("settings"). Returns the JSON it answered and the revision of the document (its ETag). Raises _Conflict when a
+        change was refused because the document had changed, and ListError for anything else."""
         # The key travels in a header of its own: some web hosts do not pass "Authorization" on to PHP.
         headers = {"X-SmartRecord-Key": self.key, "Accept": "application/json", "User-Agent": "SmartRecord"}
         body = None
@@ -531,7 +551,8 @@ class ServerList:
             body = json.dumps(content, ensure_ascii=False).encode("utf-8")
             headers.update({"Content-Type": "application/json; charset=utf-8", "If-Match": revision})
         try:
-            request = urllib.request.Request(self.endpoint, body, headers, method=method)
+            url = self.endpoint if doc == "list" else f"{self.endpoint}?doc={doc}"
+            request = urllib.request.Request(url, body, headers, method=method)
             with _OPENER.open(request, timeout=SERVER_TIMEOUT_SECONDS) as answer:
                 raw, etag = answer.read(), answer.headers.get("ETag", "")
         except urllib.error.HTTPError as exc:  # the server answered, with a refusal
@@ -548,8 +569,8 @@ class ServerList:
         try:
             return json.loads(raw.decode("utf-8")), etag
         except ValueError:
-            raise ListError("the server did not answer with a meeting list: is that the address of a SmartRecord "
-                            "server?") from None
+            raise ListError(f"the server did not answer with {'a meeting list' if doc == 'list' else 'settings'}: is "
+                            "that the address of a SmartRecord server?") from None
 
     @staticmethod
     def _refusal(exc: urllib.error.HTTPError) -> str:
@@ -565,6 +586,119 @@ class ServerList:
         with contextlib.suppress(OSError, ValueError, AttributeError, http.client.HTTPException):
             said = str(json.loads(exc.read().decode("utf-8")).get("error") or "")
         return f"the server answered {exc.code}: {said or exc.reason}"
+
+
+# -- the settings the computers have in common -----------------------------------------------------------------------
+
+SECRET_SETTINGS = ("youtube_client_secret", "meeting_server_key")  # what a list on the screen does not show
+# The YouTube channel connected on a computer (its youtube_token.json) can be kept on the server too, under this name
+# in the settings, so that the other computers are connected to the same channel without asking Google again.
+YOUTUBE_TOKEN_SETTING = "youtube_token"
+
+
+@dataclass
+class Pull:
+    """What taking the settings of the server would do on this computer (see fetch_pull)."""
+
+    changes: dict[str, tuple] = field(default_factory=dict)  # name -> (the value here now, the value of the server)
+    same: list[str] = field(default_factory=list)  # kept by the server, and this computer already has them so
+    left_out: dict[str, str] = field(default_factory=dict)  # name -> why it is not taken
+    notes: list[str] = field(default_factory=list)  # what the user should know about what is taken
+
+    @property
+    def empty(self) -> bool:
+        """True when the server keeps no settings at all."""
+        return not (self.changes or self.same or self.left_out)
+
+
+def _same_kind(value, default) -> bool:
+    """True when `value` is the kind of value a setting takes (what its default is): text, a number, true or false, or
+    a list of texts. A settings document is typed by a person, so a wrong kind must not reach config.json."""
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, (int, float)):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(default, str):
+        return isinstance(value, str)
+    if isinstance(default, list):
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+    return False
+
+
+def fetch_pull(cfg: dict) -> Pull:
+    """Reads the settings the server keeps for all the computers and works out what taking them would change here.
+    Nothing is changed (apply_pull does that, once the user has seen it). `cfg` holds the address of the server and its
+    key. Raises ListError when the list is not on a server, or the server cannot be asked."""
+    remote = list_file(cfg)
+    if not isinstance(remote, ServerList):
+        raise ListError("the meeting list is not on a server: put the address of a SmartRecord server and its key in "
+                        "Settings first")
+    pull = Pull()
+    for name, value in remote.read_settings().items():
+        if name in NOT_SHARED:
+            pull.left_out[name] = "it says where this computer finds the list"
+        elif name == YOUTUBE_TOKEN_SETTING:
+            _pull_channel(pull, value)
+        elif name not in DEFAULT_CONFIG:
+            pull.left_out[name] = "this version of SmartRecord has no such setting"
+        elif not _same_kind(value, DEFAULT_CONFIG[name]):
+            pull.left_out[name] = "the value is not the kind this setting takes"
+        elif value == cfg.get(name, DEFAULT_CONFIG[name]):
+            pull.same.append(name)
+        else:
+            pull.changes[name] = (cfg.get(name, DEFAULT_CONFIG[name]), value)
+    if "youtube_client_id" in pull.changes and YOUTUBE_TOKEN_SETTING not in pull.changes and YOUTUBE_TOKEN_FILE.exists():
+        pull.notes.append("The YouTube channel of this computer was connected with the client it has now: connect it "
+                          "again (Settings, Connect YouTube channel) if uploads are refused.")
+    return pull
+
+
+def _pull_channel(pull: Pull, value) -> None:
+    """The YouTube channel the server keeps: it is taken when it is another one than the channel connected here."""
+    from . import youtube  # (youtube uses this module)
+
+    token = youtube.token_from(value)
+    if token is None:
+        pull.left_out[YOUTUBE_TOKEN_SETTING] = "it is not the content of a youtube_token.json with a refresh token"
+        return
+    current = youtube.load_token()
+    if current.refresh_token == token.refresh_token:
+        pull.same.append(YOUTUBE_TOKEN_SETTING)
+    else:
+        pull.changes[YOUTUBE_TOKEN_SETTING] = (asdict(current) if current.connected else None, asdict(token))
+
+
+def apply_pull(pull: Pull) -> dict:
+    """Puts what a pull changes in config.json, on what the file holds now (a --set of this run is not saved), and the
+    channel in youtube_token.json. Returns the settings as saved."""
+    cfg = load_config()
+    cfg.update({name: new for name, (_, new) in pull.changes.items() if name != YOUTUBE_TOKEN_SETTING})
+    save_config(cfg)
+    if YOUTUBE_TOKEN_SETTING in pull.changes:
+        from . import youtube
+
+        youtube.save_token(youtube.Token(**pull.changes[YOUTUBE_TOKEN_SETTING][1]))
+    return cfg
+
+
+def show_setting(name: str, value) -> str:
+    """A value as a list on the screen shows it: a secret is only said to be there, a long value is cut."""
+    if name in SECRET_SETTINGS:
+        return "(set)" if value else "(empty)"
+    if name == YOUTUBE_TOKEN_SETTING:  # the token itself is never shown, only whose channel it is
+        return f"(channel: {value.get('channel_title') or value.get('channel_id') or 'not named'})" if value else "(none)"
+    text = json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= 60 else text[:57] + "..."
+
+
+def describe_pull(pull: Pull) -> list[str]:
+    """What a pull changes or leaves out, one line each (the window and the command line show the same lines)."""
+    lines = [f"{name}: {show_setting(name, old)} -> {show_setting(name, new)}"
+             for name, (old, new) in pull.changes.items()]
+    if pull.same:
+        lines.append(f"Already the same here: {', '.join(pull.same)}")
+    lines += [f"Not taken, {name}: {why}" for name, why in pull.left_out.items()]
+    return lines + pull.notes
 
 
 # -- this computer's own copy ----------------------------------------------------------------------------------------

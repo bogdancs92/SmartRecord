@@ -9,6 +9,7 @@ Run: python -m unittest -v"""
 import contextlib
 import http.client
 import http.server
+import io
 import itertools
 import json
 import os
@@ -19,13 +20,15 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from smartrecord import activity, config, links, scheduler
+from smartrecord import activity, cli, config, links, scheduler
 from smartrecord.config import Meeting
 from tests import test_shared_list as shared  # the module, not its classes: they would be collected a second time
 
@@ -37,6 +40,9 @@ LINK = shared.LINK
 DOWN = "http://down.test"  # an address where nobody answers (see Network)
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 GUARD = "<?php http_response_code(404); exit; ?>\n"  # the first line of the stored list (see api.php)
+# What a youtube_token.json holds once a channel is connected (the fields of youtube.Token)
+CHANNEL = {"access_token": "access-1", "refresh_token": "refresh-1", "expires_at": 1999999999.5,
+           "scope": "https://www.googleapis.com/auth/youtube.upload", "channel_id": "UC123", "channel_title": "My channel"}
 
 
 def setUpModule():
@@ -107,16 +113,40 @@ class Server:
                 self.process.wait(5)
         self.log.close()
 
-    def store(self, text):
-        """Puts `text` in the stored list, as if somebody had edited the file on the server."""
+    def store(self, text, name="meeting-list.php"):
+        """Puts `text` in the stored list (or in another stored file), as if somebody had edited it on the server."""
         self.data.mkdir(exist_ok=True)
-        self.stored.write_text(text, encoding="utf-8")
+        (self.data / name).write_text(text, encoding="utf-8")
+
+    def keep_settings(self, data):
+        """What the web page does when the settings of all the computers are saved there."""
+        revision = call_server(self, "GET", "/api.php?doc=settings")[1].getheader("ETag")
+        status, _, body = call_server(self, "POST", "/api.php?doc=settings", data, headers={"If-Match": revision})
+        assert status == 200, body
 
     def stored_json(self):
         """What the stored list holds (the first line, which keeps the web out of the file, is not JSON)."""
         text = self.stored.read_text(encoding="utf-8")
         assert text.startswith(GUARD), text[:80]
         return json.loads(text[len(GUARD):])
+
+
+def call_server(server, method, path="/api.php", body=None, key=KEY, headers=None):
+    """One request to a Server. Returns (status, response, body), the body decoded when it is JSON."""
+    headers = dict(headers or {})
+    if key is not None:
+        headers["X-SmartRecord-Key"] = key
+    if body is not None and not isinstance(body, bytes):
+        body = json.dumps(body).encode("utf-8")
+    connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=15)
+    try:
+        connection.request(method, path, body, headers)
+        answer = connection.getresponse()
+        raw = answer.read()
+    finally:
+        connection.close()
+    return answer.status, answer, (json.loads(raw) if "json" in answer.getheader("Content-Type", "") else
+                                   raw.decode("utf-8"))
 
 
 def hanging_address(test):
@@ -174,9 +204,9 @@ def spy_on_requests(test):
     sent = []
     real = config.ServerList._ask
 
-    def spy(remote, method, *args):
+    def spy(remote, method, *args, **kwargs):
         sent.append(method)
-        return real(remote, method, *args)
+        return real(remote, method, *args, **kwargs)
 
     test.enterContext(mock.patch.object(config.ServerList, "_ask", spy))
     return sent
@@ -190,20 +220,7 @@ class ApiTests(unittest.TestCase):
 
     def call(self, method, path="/api.php", body=None, key=KEY, headers=None):
         """One request. Returns (status, response, body), the body decoded when it is JSON."""
-        headers = dict(headers or {})
-        if key is not None:
-            headers["X-SmartRecord-Key"] = key
-        if body is not None and not isinstance(body, bytes):
-            body = json.dumps(body).encode("utf-8")
-        connection = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=15)
-        try:
-            connection.request(method, path, body, headers)
-            answer = connection.getresponse()
-            raw = answer.read()
-        finally:
-            connection.close()
-        return answer.status, answer, (json.loads(raw) if "json" in answer.getheader("Content-Type", "") else
-                                       raw.decode("utf-8"))
+        return call_server(self.server, method, path, body, key, headers)
 
     def etag(self):
         return self.call("GET")[1].getheader("ETag")
@@ -454,6 +471,127 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.try_keys(12), [401] * 12)  # nothing can be noted, and nothing breaks
         self.assertEqual(self.call("GET")[0], 200)
 
+    # -- the settings the computers share: a second document, with the same key and the same rules --------------------
+
+    SHARED = {"sound_threshold": 0.02, "max_hours": 6, "youtube_client_id": "id.apps.example.com",
+              "youtube_client_secret": "the-secret", "video_codec_args": ["-c:v", "libx264", "-crf", "30"],
+              "tray_icon": False, "display_name": "Réunion é 😀"}
+
+    def settings(self, method, body=None, key=KEY, headers=None):
+        return self.call(method, "/api.php?doc=settings", body=body, key=key, headers=headers)
+
+    def settings_etag(self):
+        return self.settings("GET")[1].getheader("ETag")
+
+    def share(self, data=None, etag=None):
+        return self.settings("POST", self.SHARED if data is None else data, headers={"If-Match": etag or self.settings_etag()})
+
+    def test_a_new_server_shares_no_settings(self):
+        status, answer, body = self.settings("GET")
+        self.assertEqual((status, body), (200, {}))
+        self.assertTrue(answer.getheader("ETag"))
+        self.assertFalse(self.server.data.exists())  # reading writes nothing
+
+    def test_settings_are_kept_and_come_back_as_they_were(self):
+        data = {**self.SHARED, "ratio": 5.0}
+        status, answer, body = self.share(data)
+        self.assertEqual((status, body), (200, data))
+        status, answer, body = self.settings("GET")
+        self.assertEqual((status, body), (200, data))
+        self.assertIsInstance(body["ratio"], float)  # 5.0 stays 5.0
+        self.assertIn("Réunion", (self.server.data / "settings.php").read_text(encoding="utf-8"))  # readable, not é
+
+    def test_the_settings_and_the_list_do_not_touch_each_other(self):
+        self.assertEqual(self.save(listing(meeting("a")))[0], 200)
+        list_revision = self.etag()
+        self.assertEqual(self.share()[0], 200)
+        self.assertEqual(self.etag(), list_revision)  # the list did not change
+        self.assertEqual(self.call("GET")[2]["meetings"][0]["id"], "a")
+        self.assertEqual(self.save(listing(meeting("b")))[0], 200)
+        self.assertEqual(self.settings("GET")[2], self.SHARED)  # nor did the settings
+
+    def test_a_change_of_the_settings_is_made_on_the_revision_that_was_read(self):
+        first = self.settings_etag()
+        self.assertEqual(self.share({"max_hours": 4}, first)[0], 200)
+        status, _, body = self.share({"max_hours": 6}, first)  # an old revision
+        self.assertEqual(status, 412)
+        self.assertIn("read it again", body["error"])
+        self.assertEqual(self.settings("GET")[2], {"max_hours": 4})
+        self.assertEqual(self.settings("POST", {"max_hours": 6})[0], 428)  # no If-Match
+        self.assertEqual(self.settings("GET")[2], {"max_hours": 4})
+
+    def test_the_settings_before_the_last_change_are_kept(self):
+        self.share({"max_hours": 4})
+        self.share({"max_hours": 6})
+        before = (self.server.data / "settings.bak.php").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(before[len(GUARD):]), {"max_hours": 4})
+
+    def test_the_settings_that_say_where_the_list_is_are_not_shared(self):
+        etag = self.settings_etag()
+        for name in ("meeting_file", "meeting_server_key"):
+            with self.subTest(name):
+                status, _, body = self.share({"max_hours": 4, name: "anything"}, etag)
+                self.assertEqual(status, 400)
+                self.assertIn(f'"{name}" says where a computer finds the list: it is not shared', body["error"])
+        self.assertFalse((self.server.data / "settings.php").exists())
+
+    def test_what_is_not_a_settings_object_is_refused(self):
+        etag = self.settings_etag()
+        for name, data in {"a list": [], "a number": 5, "text": "meeting_file", "null": None}.items():
+            with self.subTest(name):
+                status, _, body = self.settings("POST", json.dumps(data).encode(), headers={"If-Match": etag})
+                self.assertEqual(status, 400)
+                self.assertIn("this is not settings the computers can use", body["error"])
+        self.assertEqual(self.settings("POST", b"{not json", headers={"If-Match": etag})[0], 400)
+        self.assertEqual(self.share({}, etag)[0], 200)  # nothing shared (yet) is fine
+        self.assertEqual(self.settings("GET")[2], {})
+
+    def test_the_settings_are_for_the_key_too(self):
+        self.share()
+        for key in (None, "", "wrong"):
+            with self.subTest(key=key):
+                self.assertEqual(self.settings("GET", key=key)[0], 401)
+                self.assertEqual(self.settings("POST", {"max_hours": 1}, key=key, headers={"If-Match": '"x"'})[0], 401)
+        self.assertEqual(self.settings("GET")[2], self.SHARED)
+
+    def test_wrong_keys_are_counted_on_the_settings_too(self):
+        for number in range(10):
+            self.settings("GET", key=f"wrong-key-number-{number:03d}")
+        self.assertEqual(self.call("GET")[0], 429)  # the list is refused to the address that tried keys on the settings
+        self.assertEqual(self.settings("GET")[0], 429)
+
+    def test_a_document_that_does_not_exist_is_refused_after_the_key(self):
+        for path in ("/api.php?doc=other", "/api.php?doc=", "/api.php?doc[]=settings", "/api.php?doc=LIST"):
+            with self.subTest(path=path):
+                status, _, body = self.call("GET", path)
+                self.assertEqual(status, 400)
+                self.assertIn("unknown document", body["error"])
+                self.assertEqual(self.call("GET", path, key=None)[0], 401)  # the key comes first
+        self.assertEqual(self.call("GET", "/api.php?doc=list")[0], 200)  # "list" is the meeting list, as without doc
+
+    def test_the_stored_settings_cannot_be_read_from_the_web(self):
+        self.share()
+        self.share({**self.SHARED, "youtube_client_secret": "another-secret"})  # the first ones are kept as the backup
+        self.assertTrue((self.server.data / "settings.bak.php").exists())
+        for path in ("/data/settings.php", "/data/settings.bak.php", "/api.php?doc=settings"):
+            with self.subTest(path=path):
+                status, _, body = self.call("GET", path, key=None)
+                self.assertIn(status, (401, 404))
+                self.assertNotIn("the-secret", str(body))
+                self.assertNotIn("another-secret", str(body))
+        self.assertEqual(self.call("GET", "/data/settings.php", key=None)[0], 404)
+        self.assertEqual(self.call("GET", "/data/settings.bak.php", key=None)[0], 404)
+
+    def test_stored_settings_that_cannot_be_used_are_reported_and_left_alone(self):
+        self.server.data.mkdir()
+        (self.server.data / "settings.php").write_text("{broken", encoding="utf-8")
+        status, _, body = self.settings("GET")
+        self.assertEqual(status, 500)
+        self.assertIn("the stored settings cannot be used", body["error"])
+        self.assertEqual(self.share(None, '"x"')[0], 500)
+        self.assertEqual((self.server.data / "settings.php").read_text(encoding="utf-8"), "{broken")
+        self.assertEqual(self.call("GET")[0], 200)  # the list is not affected
+
 
 def page_script():
     """The JavaScript of the web page, as the browser gets it (api.php is next to the page)."""
@@ -536,7 +674,22 @@ const page = globalThis.page;
 const parts = iso => /^(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)$/.exec(iso).slice(1).map(Number);
 const wallOfIso = iso => { const [y, mo, d, h, mi, s] = parts(iso); return Date.UTC(y, mo - 1, d, h, mi, s); };
 const localOfIso = iso => { const [y, mo, d, h, mi, s] = parts(iso); return new Date(y, mo - 1, d, h, mi, s); };
+const attempt = work => { try { return {ok: work()}; } catch (err) { return {error: err.message}; } };
 fs.writeFileSync(process.argv[3], JSON.stringify({
+  settingsFiles: input.settingsFiles.map(data => attempt(() => page.readSettingsFile(data))),
+  // what the page keeps on the server when a file is loaded and Save settings is chosen at once
+  saved: input.settingsFiles.map(data => attempt(() => {
+    const found = page.readSettingsFile(data);
+    return page.settingsDocument(found.settings ? JSON.stringify(found.settings) : '', found.id, found.secret, found.token);
+  })),
+  documents: input.documents.map(c => attempt(() => page.settingsDocument(c.text, c.id, c.secret, c.token))),
+  splits: input.splits.map(doc => page.splitSettings(doc)),
+  again: input.splits.map(doc => attempt(() => {
+    const form = page.splitSettings(doc);
+    return page.settingsDocument(form.text, form.id, form.secret, form.token);
+  })),
+  listFiles: input.listFiles.map(data => attempt(() => page.readListFile(data))),
+  tokens: input.tokens.map(value => page.tokenFrom(value)),
   next: input.next.map(c => {
     const at = page.nextStart(c.meeting, wallOfIso(c.now));
     return at === null ? null : new Date(at).toISOString().slice(0, 19);
@@ -545,7 +698,8 @@ fs.writeFileSync(process.argv[3], JSON.stringify({
   describe: input.describe.map(c => page.describe(c.line, localOfIso(c.now))),
   ids: input.ids.map(title => page.newId(title)),
   redact: input.redact.map(text => page.redact(text)),
-  constants: {REPEATS: page.REPEATS, DOING: page.DOING, STALE_SECONDS: page.STALE_SECONDS},
+  constants: {REPEATS: page.REPEATS, DOING: page.DOING, STALE_SECONDS: page.STALE_SECONDS,
+              NOT_SHARED: page.NOT_SHARED, OWN_FOLDERS: page.OWN_FOLDERS, YOUTUBE: page.YOUTUBE, TOKEN: page.TOKEN},
 }));
 process.exit(0);
 """
@@ -560,6 +714,73 @@ process.exit(0);
               "-leading and trailing-", "abcdefghijklmnopqrstuvw-yz"]
     LINKS = ["https://us02web.zoom.us/j/81234567890?pwd=SECRET&uname=Bob", "https://x/y?tk=abc&p=123",
              "https://x?passcode=zzz and more", "nothing to hide: https://meet.google.com/abc-defg-hij", "?pwd=a&pwd=b"]
+    # the client file that Google Cloud gives (client_secret.json)
+    GOOGLE = {"installed": {"client_id": "123-abc.apps.googleusercontent.com", "project_id": "my-project",
+                            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                            "token_uri": "https://oauth2.googleapis.com/token", "client_secret": "GOCSPX-fake",
+                            "redirect_uris": ["http://localhost"]}}
+    # the files a person may load as settings, by what they are
+    SETTINGS_FILES = {
+        "config.json": {**config.DEFAULT_CONFIG, "youtube_client_id": "id-1", "youtube_client_secret": "secret-1",
+                        "meeting_file": "https://x.example", "meeting_server_key": "k"},
+        "config.json without a client": dict(config.DEFAULT_CONFIG),
+        "bundle with a channel": {"max_hours": 4, "youtube_client_id": "id-1", "youtube_token": CHANNEL},
+        "bundle with a channel that cannot be used": {"max_hours": 4, "youtube_token": {"access_token": "x"}},
+        "google, desktop app": GOOGLE,
+        "google, web": {"web": GOOGLE["installed"]},
+        "google without a secret": {"installed": {"client_id": "x"}},
+        "channel": CHANNEL,
+        "channel without a refresh token": {"access_token": "a", "refresh_token": "", "channel_id": "UC1"},
+        "channel with an access token only": {"access_token": "a"},
+        "meeting list": listing(meeting()),
+        "an array": [], "text": "hello", "null": None,
+        "some settings": {"max_hours": 4},
+        "nothing": {},
+    }
+    # what the settings form says (JSON text, id, secret, channel)
+    DOCUMENTS = {
+        "nothing": ("", "", "", None),
+        "spaces": ("  \n ", "  ", " ", None),
+        "settings": ('{"max_hours": 4, "tray_icon": false, "video_codec_args": ["-c:v", "libx264"]}', "", "", None),
+        "boxes": ("", " id-1 ", " secret-1 ", None),
+        "everything": ('{"max_hours": 4}', "id-1", "secret-1", CHANNEL),
+        "invalid json": ('{"max_hours": ', "", "", None),
+        "not an object": ("[1, 2]", "", "", None),
+        "a number": ("5", "", "", None),
+        "null": ("null", "", "", None),
+        "where the list is": ('{"meeting_file": "x"}', "", "", None),
+        "the server key": ('{"max_hours": 1, "meeting_server_key": "x"}', "", "", None),
+        "the client in the json": ('{"youtube_client_secret": "x"}', "", "", None),
+        "the channel in the json": ('{"youtube_token": {}}', "", "", None),
+    }
+    SPLITS = {
+        "nothing": {},
+        "everything": {"max_hours": 4, "youtube_client_id": "id", "youtube_client_secret": "s", "youtube_token": CHANNEL},
+        "only the channel": {"youtube_token": CHANNEL},
+        "values of another kind": {"youtube_client_id": 5, "youtube_client_secret": None, "youtube_token": "x"},
+    }
+    LIST_FILES = {
+        "a list": listing(meeting("a"), meeting("b"), computers=("PC-A", "PC-B")),
+        "no computers": {"meetings": [meeting("a")]},
+        "computers that are not text": {"computers": [1, "PC-A"], "meetings": []},
+        "no meetings": {"computers": ["PC-A"]},
+        "settings": {"max_hours": 4},
+        "a meeting without an id": {"meetings": [{"title": "x"}]},
+        "a meeting that is not an object": {"meetings": ["x"]},
+        "an array": [],
+    }
+    TOKENS = {
+        "what the program writes": CHANNEL,
+        "a refresh token only": {"refresh_token": "r"},
+        "other fields": {"refresh_token": "r", "other": 1},
+        "an empty refresh token": {"refresh_token": " "},
+        "an access token only": {"access_token": "a"},
+        "text": "r", "an array": [CHANNEL], "null": None,
+        "time as text": {**CHANNEL, "expires_at": "soon"},
+        "time as true": {**CHANNEL, "expires_at": True},
+        "time as a whole number": {**CHANNEL, "expires_at": 5},
+        "a title that is not text": {**CHANNEL, "channel_title": 5},
+    }
 
     @classmethod
     def setUpClass(cls):
@@ -568,7 +789,8 @@ process.exit(0);
         script = page_script().rstrip()
         assert script.endswith("})();"), "the script of the page does not end the way this test expects"
         script = script[:-len("})();")] + ("globalThis.page = {nextStart, delivery, describe, newId, redact, REPEATS, "
-                                            "DOING, STALE_SECONDS};\n})();")
+                                            "DOING, STALE_SECONDS, readSettingsFile, settingsDocument, splitSettings, "
+                                            "readListFile, tokenFrom, NOT_SHARED, OWN_FOLDERS, YOUTUBE, TOKEN};\n})();")
         (folder / "run.js").write_text(cls.HARNESS.replace("/*PAGE*/", script), encoding="utf-8")
 
         def iso(when):
@@ -599,7 +821,11 @@ process.exit(0);
         cases = {"next": [{"now": iso(now), "meeting": m} for now, m in cls.schedules],
                  "delivery": [{"now": iso(now), "meeting": m} for now, m in cls.deliveries],
                  "describe": [{"now": iso(now), "line": line} for line in cls.lines],
-                 "ids": cls.TITLES, "redact": cls.LINKS}
+                 "ids": cls.TITLES, "redact": cls.LINKS,
+                 "settingsFiles": list(cls.SETTINGS_FILES.values()),
+                 "documents": [dict(zip(("text", "id", "secret", "token"), form)) for form in cls.DOCUMENTS.values()],
+                 "splits": list(cls.SPLITS.values()), "listFiles": list(cls.LIST_FILES.values()),
+                 "tokens": list(cls.TOKENS.values())}
         (folder / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
         done = subprocess.run([NODE, str(folder / "run.js"), str(folder / "cases.json"), str(folder / "answers.json")],
                               capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
@@ -640,6 +866,142 @@ process.exit(0);
         for text, got in zip(self.LINKS, self.answers["redact"], strict=True):
             with self.subTest(text=text):
                 self.assertEqual(got, links.redact(text))
+
+    # -- the settings of the computers, and the files the page loads and saves -------------------------------------------
+
+    def answer(self, kind, name):
+        """What the page answered for a case: {"ok": ...} or {"error": ...} (the form's parts, or null, for a few kinds)."""
+        cases = {"settingsFiles": self.SETTINGS_FILES, "saved": self.SETTINGS_FILES, "documents": self.DOCUMENTS,
+                 "splits": self.SPLITS, "again": self.SPLITS, "listFiles": self.LIST_FILES, "tokens": self.TOKENS}[kind]
+        return self.answers[kind][list(cases).index(name)]
+
+    def test_the_page_and_the_program_agree_on_the_names_the_computers_do_not_share(self):
+        constants = self.answers["constants"]
+        self.assertEqual(constants["NOT_SHARED"], list(config.NOT_SHARED))
+        self.assertEqual(constants["TOKEN"], config.YOUTUBE_TOKEN_SETTING)
+        self.assertEqual(constants["YOUTUBE"], ["youtube_client_id", "youtube_client_secret"])
+        for name in constants["NOT_SHARED"] + constants["OWN_FOLDERS"] + constants["YOUTUBE"]:
+            self.assertIn(name, config.DEFAULT_CONFIG)  # they are settings of the program
+
+    def test_a_config_json_gives_the_settings_that_all_the_computers_can_share(self):
+        found = self.answer("settingsFiles", "config.json")["ok"]
+        left = ["meeting_file", "meeting_server_key", "recordings_dir", "ffmpeg_path"]
+        self.assertEqual(found["left"], left)
+        self.assertEqual(list(found["settings"]), [name for name in config.DEFAULT_CONFIG
+                                                   if name not in left and not name.startswith("youtube_client")])
+        self.assertEqual((found["id"], found["secret"], found["token"]), ("id-1", "secret-1", None))
+        bare = self.answer("settingsFiles", "config.json without a client")["ok"]
+        self.assertEqual((bare["id"], bare["secret"]), ("", ""))  # nothing to put in the boxes
+
+    def test_what_the_page_keeps_for_a_config_json_is_taken_by_a_computer_whole(self):
+        doc = self.answer("saved", "config.json")["ok"]
+        server = Server(self)
+        server.keep_settings(doc)  # the server accepts it
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with mock.patch.object(config, "CONFIG_FILE", root / "config.json"), \
+                mock.patch.object(config, "YOUTUBE_TOKEN_FILE", root / "youtube_token.json"):
+            pull = config.fetch_pull({**config.DEFAULT_CONFIG, "meeting_file": server.url, "meeting_server_key": KEY})
+        self.assertEqual(pull.left_out, {})  # no computer leaves anything out
+        self.assertEqual(sorted([*pull.changes, *pull.same]), sorted(doc))
+
+    def test_a_channel_loaded_in_the_page_is_taken_by_a_computer(self):
+        server = Server(self)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for case in ("channel", "bundle with a channel"):
+            server.keep_settings(self.answer("saved", case)["ok"])
+            with mock.patch.object(config, "CONFIG_FILE", root / "config.json"), \
+                    mock.patch.object(config, "YOUTUBE_TOKEN_FILE", root / "youtube_token.json"):
+                pull = config.fetch_pull({**config.DEFAULT_CONFIG, "meeting_file": server.url, "meeting_server_key": KEY})
+            self.assertEqual((pull.left_out, pull.changes["youtube_token"]), ({}, (None, CHANNEL)), case)
+
+    def test_the_program_and_google_read_the_client_file_in_the_same_way(self):
+        from smartrecord import youtube
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for case in ("google, desktop app", "google, web"):
+            with self.subTest(case):
+                file = folder / "client_secret.json"
+                file.write_text(json.dumps(self.SETTINGS_FILES[case]), encoding="utf-8")
+                with mock.patch.object(config, "YOUTUBE_CLIENT_FILE", file):
+                    expected = youtube.client_config({})
+                found = self.answer("settingsFiles", case)["ok"]
+                self.assertEqual(((found["id"], found["secret"]), found["settings"], found["token"]), (expected, None, None))
+
+    def test_the_file_of_a_channel_is_read_and_the_files_that_are_not_settings_are_refused_with_the_reason(self):
+        found = self.answer("settingsFiles", "channel")["ok"]
+        self.assertEqual((found["settings"], found["id"], found["secret"], found["token"]), (None, "", "", CHANNEL))
+        bundle = self.answer("settingsFiles", "bundle with a channel")["ok"]
+        self.assertEqual((bundle["settings"], bundle["id"], bundle["token"]), ({"max_hours": 4}, "id-1", CHANNEL))
+        self.assertEqual(self.answer("settingsFiles", "some settings")["ok"]["settings"], {"max_hours": 4})
+        self.assertEqual(self.answer("settingsFiles", "nothing")["ok"]["settings"], {})
+        for case, expected in {
+                "meeting list": "meeting list, not settings", "an array": "JSON object", "text": "JSON object",
+                "null": "JSON object", "google without a secret": "client_id and client_secret",
+                "channel without a refresh token": "no refresh token", "channel with an access token only": "no refresh token",
+                "bundle with a channel that cannot be used": "no refresh token"}.items():
+            with self.subTest(case):
+                self.assertIn(expected, self.answer("settingsFiles", case)["error"])
+
+    def test_the_settings_form_makes_the_document_the_server_keeps(self):
+        def document(name):
+            return self.answer("documents", name)
+
+        self.assertEqual(document("nothing")["ok"], {})
+        self.assertEqual(document("spaces")["ok"], {})
+        self.assertEqual(document("settings")["ok"],
+                         {"max_hours": 4, "tray_icon": False, "video_codec_args": ["-c:v", "libx264"]})
+        self.assertEqual(document("boxes")["ok"], {"youtube_client_id": "id-1", "youtube_client_secret": "secret-1"})
+        self.assertEqual(document("everything")["ok"], {"max_hours": 4, "youtube_client_id": "id-1",
+                                                        "youtube_client_secret": "secret-1", "youtube_token": CHANNEL})
+        for name, expected in {
+                "invalid json": "not valid JSON", "not an object": "must be a JSON object", "a number": "must be a JSON object",
+                "null": "must be a JSON object", "where the list is": "“meeting_file” says where a computer finds the list",
+                "the server key": "“meeting_server_key” says where a computer finds the list",
+                "the client in the json": "its own box", "the channel in the json": "youtube_token.json"}.items():
+            with self.subTest(name):
+                self.assertIn(expected, document(name)["error"])
+
+    def test_the_server_refuses_what_the_page_refuses_and_keeps_what_the_page_makes(self):
+        server = Server(self)
+        for name in ("settings", "boxes", "everything"):
+            server.keep_settings(self.answer("documents", name)["ok"])  # (it fails when the server says no)
+        for name in config.NOT_SHARED:
+            etag = call_server(server, "GET", "/api.php?doc=settings")[1].getheader("ETag")
+            status = call_server(server, "POST", "/api.php?doc=settings", {name: "x"}, headers={"If-Match": etag})[0]
+            self.assertEqual(status, 400, name)
+
+    def test_a_settings_document_is_shown_in_the_form_and_is_made_again_as_it_was(self):
+        self.assertEqual(self.answer("splits", "everything"), {
+            "id": "id", "secret": "s", "token": CHANNEL, "text": '{\n  "max_hours": 4\n}'})
+        self.assertEqual(self.answer("splits", "nothing"), {"id": "", "secret": "", "token": None, "text": ""})
+        self.assertEqual(self.answer("splits", "values of another kind"), {"id": "", "secret": "", "token": None, "text": ""})
+        self.assertEqual(self.answer("splits", "only the channel")["token"], CHANNEL)
+        for name in ("nothing", "everything", "only the channel"):
+            with self.subTest(name):
+                self.assertEqual(self.answer("again", name)["ok"], self.SPLITS[name])
+
+    def test_a_list_file_is_read_as_the_program_reads_it(self):
+        found = self.answer("listFiles", "a list")["ok"]
+        self.assertEqual(([m["id"] for m in found["meetings"]], found["computers"]), (["a", "b"], ["PC-A", "PC-B"]))
+        config._list_from({**found, "activity": {}})  # the program takes it too
+        self.assertEqual(self.answer("listFiles", "no computers")["ok"]["computers"], [])
+        self.assertEqual(self.answer("listFiles", "computers that are not text")["ok"]["computers"], ["1", "PC-A"])
+        for name, expected in {"no meetings": "not a meeting list", "settings": "not a meeting list",
+                               "an array": "not a meeting list", "a meeting without an id": "no id",
+                               "a meeting that is not an object": "no id"}.items():
+            with self.subTest(name):
+                self.assertIn(expected, self.answer("listFiles", name)["error"])
+
+    def test_a_channel_is_read_as_the_program_reads_it(self):
+        from smartrecord import youtube
+
+        for name, value in self.TOKENS.items():
+            got, token = self.answer("tokens", name), youtube.token_from(value)
+            with self.subTest(name):
+                if token is None:
+                    self.assertIsNone(got)
+                else:
+                    self.assertEqual({**asdict(youtube.Token()), **got}, asdict(token))
 
     def test_the_words_are_the_words_of_the_program(self):
         constants = self.answers["constants"]
@@ -951,6 +1313,375 @@ class ServerListTests(unittest.TestCase):
         with self.assertRaises(config.ListError):
             config.start_list_from({**shared.CFG, "meeting_file": ""}, wrong_key)
         self.assertEqual(config.read_list(self.remote).computers, ["PC-A"])
+
+
+class Var:
+    """A tkinter variable, without a window."""
+
+    def __init__(self, value=""):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class WindowStandIn:
+    """What the "Pull from server..." button of the Settings window uses, without a screen: the real methods of the
+    window run on this, so what they do with the server and with config.json is real; the window's variables are plain
+    ones and the button only notes how it was set."""
+
+    def __init__(self, cfg):
+        from smartrecord import gui
+
+        for name in ("pull_settings", "_offer_pull", "_pull_failed", "_address"):
+            setattr(self, name, types.MethodType(getattr(gui.SettingsWindow, name), self))
+        self.app = types.SimpleNamespace(cfg=cfg, in_background=self.in_background)
+        self.file, self.server_key = Var(cfg["meeting_file"]), Var(cfg["meeting_server_key"])
+        self.browser, self.youtube_id = Var(cfg["meeting_browser"]), Var(cfg["youtube_client_id"])
+        self.youtube_secret, self.youtube_privacy = Var(cfg["youtube_client_secret"]), Var(cfg["youtube_privacy"])
+        self.youtube_status = Var("No YouTube channel connected.")
+        self.pull_button = mock.Mock()
+        self.exists = True
+
+    def winfo_exists(self):
+        return self.exists
+
+    @staticmethod
+    def in_background(job, then=None, on_error=None):  # at once, and the errors the window shows as they are
+        try:
+            result = job()
+        except (ValueError, config.ListError) as exc:
+            on_error(str(exc))
+        else:
+            then(result)
+
+
+class PullTests(unittest.TestCase):
+    """Taking the settings the server keeps for all the computers: config.fetch_pull and apply_pull, the `pull`
+    command, and the button of the Settings window. A temporary config.json: never the real one."""
+
+    SHARED = {"youtube_client_id": "id-1.apps.example.com", "youtube_client_secret": "secret-1", "max_hours": 4,
+              "tray_icon": False, "video_codec_args": ["-c:v", "libx264", "-crf", "30"]}
+
+    def setUp(self):
+        self.server = Server(self)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(config, "CONFIG_FILE", root / "config.json"))
+        self.enterContext(mock.patch.object(config, "YOUTUBE_TOKEN_FILE", root / "youtube_token.json"))
+        self.cfg = {**config.DEFAULT_CONFIG, "meeting_file": self.server.url, "meeting_server_key": KEY}
+        config.save_config(self.cfg)
+
+    def another_server(self, data):
+        """The settings of a computer that uses a server which keeps `data` for all the computers: a server of another
+        version, say, which accepts what this api.php refuses."""
+        address = serve(self, answering(200, json.dumps(data).encode(), "application/json"))
+        return {**self.cfg, "meeting_file": address}
+
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with mock.patch("smartrecord.cli.setup_logging"), contextlib.redirect_stdout(out):
+            code = cli.main(list(argv))
+        return code, out.getvalue()
+
+    # -- fetch_pull and apply_pull ---------------------------------------------------------------------------------
+
+    def test_what_the_server_keeps_is_shown_first_and_then_taken(self):
+        self.server.keep_settings(self.SHARED)
+        pull = config.fetch_pull(self.cfg)
+        self.assertEqual(config.load_config(), self.cfg)  # looking changes nothing
+        self.assertEqual(pull.changes, {
+            "youtube_client_id": ("", "id-1.apps.example.com"), "youtube_client_secret": ("", "secret-1"),
+            "max_hours": (8, 4), "tray_icon": (True, False),
+            "video_codec_args": (config.DEFAULT_CONFIG["video_codec_args"], ["-c:v", "libx264", "-crf", "30"])})
+        text = "\n".join(config.describe_pull(pull))
+        self.assertIn("max_hours: 8 -> 4", text)
+        self.assertIn('video_codec_args: ["-c:v", "libx264", "-preset", "veryfast", "-crf", "28"] -> '
+                      '["-c:v", "libx264", "-crf", "30"]', text)
+        self.assertIn("youtube_client_secret: (empty) -> (set)", text)
+        self.assertNotIn("secret-1", text)  # a secret is only said to be there
+        saved = config.apply_pull(pull)
+        self.assertEqual(config.load_config(), saved)
+        self.assertEqual({**self.cfg, **self.SHARED}, saved)  # what the server keeps, and everything else as it was
+
+    def test_a_long_value_is_cut_when_shown(self):
+        shown = config.show_setting("zoom_audio_apps", ["a-very-long-name.exe"] * 10)
+        self.assertEqual(len(shown), 60)
+        self.assertTrue(shown.endswith("..."))
+        self.assertEqual(config.show_setting("display_name", "Office"), '"Office"')
+        self.assertEqual(config.show_setting("youtube_client_secret", "x"), "(set)")
+        self.assertEqual(config.show_setting("meeting_server_key", ""), "(empty)")
+
+    def test_what_is_the_same_here_is_not_a_change(self):
+        self.server.keep_settings({"max_hours": 8, "display_name": "Office"})
+        pull = config.fetch_pull(self.cfg)
+        self.assertEqual((pull.same, pull.changes), (["max_hours"], {"display_name": ("", "Office")}))
+        self.assertIn("Already the same here: max_hours", config.describe_pull(pull))
+        again = config.fetch_pull({**self.cfg, "display_name": "Office"})
+        self.assertEqual((again.changes, again.same, again.empty), ({}, ["max_hours", "display_name"], False))
+
+    def test_a_server_that_keeps_nothing_gives_an_empty_pull(self):
+        pull = config.fetch_pull(self.cfg)
+        self.assertEqual((pull.empty, pull.changes, config.describe_pull(pull)), (True, {}, []))
+
+    def test_what_this_computer_cannot_use_is_left_out_and_said(self):
+        pull = config.fetch_pull(self.another_server({
+            "meeting_file": r"\\NAS\other.json", "meeting_server_key": "other-key", "future_option": 1,
+            "max_hours": "many", "tray_icon": 1, "video_fps": True, "video_codec_args": ["-c:v", 5],
+            "zoom_audio_apps": "zoom.exe", "display_name": "Office"}))
+        self.assertEqual(pull.changes, {"display_name": ("", "Office")})
+        self.assertEqual(sorted(pull.left_out), sorted([
+            "meeting_file", "meeting_server_key", "future_option", "max_hours", "tray_icon", "video_fps",
+            "video_codec_args", "zoom_audio_apps"]))
+        self.assertIn("where this computer finds the list", pull.left_out["meeting_file"])
+        self.assertIn("where this computer finds the list", pull.left_out["meeting_server_key"])
+        self.assertIn("no such setting", pull.left_out["future_option"])
+        for name in ("max_hours", "tray_icon", "video_fps", "video_codec_args", "zoom_audio_apps"):
+            self.assertIn("not the kind", pull.left_out[name], name)
+        text = "\n".join(config.describe_pull(pull))
+        self.assertIn("Not taken, meeting_file: it says where this computer finds the list", text)
+        self.assertNotIn("other-key", text)
+        saved = config.apply_pull(pull)
+        self.assertEqual((saved["meeting_file"], saved["meeting_server_key"]), (self.server.url, KEY))
+        self.assertEqual({**self.cfg, "display_name": "Office"}, saved)  # nothing else changed
+
+    def test_numbers_and_texts_of_the_right_kind_are_taken(self):
+        self.server.keep_settings({"sound_threshold": 0.05, "join_early_minutes": 1.5, "audio_bitrate": "96k",
+                                   "zoom_audio_apps": ["zoom.exe", "teams.exe"], "leave_meeting_when_done": False})
+        pull = config.fetch_pull(self.cfg)
+        self.assertEqual(sorted(pull.changes), ["audio_bitrate", "join_early_minutes", "leave_meeting_when_done",
+                                                "sound_threshold", "zoom_audio_apps"])
+        self.assertEqual(pull.left_out, {})
+
+    def test_a_new_client_says_that_the_channel_must_be_connected_again(self):
+        self.server.keep_settings({"youtube_client_id": "id-2", "youtube_client_secret": "secret-2"})
+        self.assertEqual(config.fetch_pull(self.cfg).notes, [])  # no channel is connected on this computer
+        config.YOUTUBE_TOKEN_FILE.write_text("{}", encoding="utf-8")
+        pull = config.fetch_pull(self.cfg)
+        self.assertIn("connect it again", " ".join(pull.notes))
+        self.assertIn("connect it again", "\n".join(config.describe_pull(pull)))
+        self.assertEqual(config.fetch_pull({**self.cfg, "youtube_client_id": "id-2"}).notes, [])  # only the secret
+
+    def test_the_youtube_channel_of_the_server_is_taken_without_showing_its_token(self):
+        from smartrecord import youtube
+
+        self.server.keep_settings({"youtube_token": CHANNEL, "max_hours": 4})
+        pull = config.fetch_pull(self.cfg)
+        self.assertEqual(pull.changes["youtube_token"], (None, CHANNEL))
+        self.assertFalse(config.YOUTUBE_TOKEN_FILE.exists())  # looking changes nothing
+        text = "\n".join(config.describe_pull(pull))
+        self.assertIn("youtube_token: (none) -> (channel: My channel)", text)
+        self.assertNotIn("refresh-1", text)
+        self.assertNotIn("access-1", text)
+        saved = config.apply_pull(pull)
+        self.assertNotIn("youtube_token", saved)  # the channel is a file of its own, not a line of config.json
+        self.assertNotIn("refresh-1", config.CONFIG_FILE.read_text(encoding="utf-8"))
+        token = youtube.load_token()
+        self.assertEqual((token.refresh_token, token.channel_title, token.expires_at, token.connected),
+                         ("refresh-1", "My channel", 1999999999.5, True))
+        self.assertEqual(saved["max_hours"], 4)
+        again = config.fetch_pull(config.load_config())
+        self.assertEqual((again.same, again.changes), (["youtube_token", "max_hours"], {}))
+
+    def test_another_channel_replaces_the_one_connected_here(self):
+        from smartrecord import youtube
+
+        youtube.save_token(youtube.Token(access_token="old", refresh_token="refresh-0", channel_title="Old channel"))
+        self.server.keep_settings({"youtube_token": CHANNEL})
+        pull = config.fetch_pull(self.cfg)
+        self.assertEqual(pull.changes["youtube_token"][0]["channel_title"], "Old channel")
+        self.assertIn("youtube_token: (channel: Old channel) -> (channel: My channel)", "\n".join(config.describe_pull(pull)))
+        config.apply_pull(pull)
+        self.assertEqual(youtube.load_token().refresh_token, "refresh-1")
+
+    def test_a_new_client_with_its_channel_needs_no_new_connection(self):
+        from smartrecord import youtube
+
+        youtube.save_token(youtube.Token(refresh_token="refresh-0"))
+        self.server.keep_settings({"youtube_client_id": "id-2", "youtube_client_secret": "secret-2",
+                                   "youtube_token": CHANNEL})
+        pull = config.fetch_pull(self.cfg)
+        self.assertEqual((sorted(pull.changes), pull.notes),
+                         (["youtube_client_id", "youtube_client_secret", "youtube_token"], []))
+
+    def test_a_youtube_channel_that_cannot_be_used_is_left_out(self):
+        for name, value in {"text": "refresh-1", "no refresh token": {"access_token": "x"},
+                            "empty refresh token": {"refresh_token": " "}, "a list": [CHANNEL],
+                            "time as text": {**CHANNEL, "expires_at": "soon"},
+                            "time as true": {**CHANNEL, "expires_at": True},
+                            "a title that is not text": {**CHANNEL, "channel_title": 5}}.items():
+            with self.subTest(name):
+                pull = config.fetch_pull(self.another_server({"youtube_token": value, "display_name": "Office"}))
+                self.assertEqual(sorted(pull.changes), ["display_name"])
+                self.assertIn("youtube_token.json with a refresh token", pull.left_out["youtube_token"])
+        self.assertFalse(config.YOUTUBE_TOKEN_FILE.exists())
+
+    def test_a_list_that_is_not_on_a_server_cannot_pull(self):
+        for setting in ("", r"C:\lists\meeting-list.json"):
+            with self.subTest(setting=setting), self.assertRaises(config.ListError) as caught:
+                config.fetch_pull({**self.cfg, "meeting_file": setting})
+            self.assertIn("not on a server", str(caught.exception))
+
+    def test_a_wrong_key_and_a_server_that_is_not_there_are_explained(self):
+        with self.assertRaises(config.ListError) as caught:
+            config.fetch_pull({**self.cfg, "meeting_server_key": "wrong"})
+        self.assertIn("refused the key", str(caught.exception))
+        with self.assertRaises(config.ListError) as caught:
+            config.fetch_pull({**self.cfg, "meeting_file": f"http://127.0.0.1:{free_port()}"})
+        self.assertIn("cannot be reached", str(caught.exception))
+
+    def test_a_server_that_is_older_than_this_program_is_explained(self):
+        old = answering(200, json.dumps(listing()).encode(), "application/json")  # it answers with the list, always
+        with self.assertRaises(config.ListError) as caught:
+            config.fetch_pull({**self.cfg, "meeting_file": serve(self, old)})
+        self.assertIn("older than this program", str(caught.exception))
+        self.assertIn("api.php", str(caught.exception))
+        for name, body, kind in (("a list", b"[]", "application/json"), ("a web page", b"<html>hi</html>", "text/html")):
+            with self.subTest(name), self.assertRaises(config.ListError) as caught:
+                config.fetch_pull({**self.cfg, "meeting_file": serve(self, answering(200, body, kind))})
+            self.assertIn("did not answer with settings", str(caught.exception))
+
+    def test_the_server_and_the_program_agree_on_what_is_not_shared(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "names.php").write_text("<?php\nrequire $argv[1];  // api.php: it only defines its functions\n"
+                                          "echo json_encode(NOT_SHARED);\n", encoding="utf-8")
+        done = subprocess.run([PHP, str(folder / "names.php"), str(SERVER / "api.php")], capture_output=True,
+                              text=True, timeout=60, creationflags=NO_WINDOW)
+        self.assertEqual((done.returncode, json.loads(done.stdout)), (0, list(config.NOT_SHARED)), done.stderr)
+        self.assertLessEqual(set(config.NOT_SHARED), set(config.DEFAULT_CONFIG))
+
+    # -- the command -----------------------------------------------------------------------------------------------
+
+    def test_the_command_shows_and_takes_the_settings_but_not_what_was_set_for_one_run(self):
+        self.server.keep_settings({"max_hours": 4, "youtube_client_secret": "secret-1"})
+        code, out = self.run_cli("pull", "--set", "display_name=Only today")
+        self.assertEqual(code, 0)
+        self.assertIn("max_hours: 8 -> 4", out)
+        self.assertIn("youtube_client_secret: (empty) -> (set)", out)
+        self.assertNotIn("secret-1", out)
+        self.assertIn("Took 2 setting(s) from the server", out)
+        saved = config.load_config()
+        self.assertEqual((saved["max_hours"], saved["youtube_client_secret"], saved["display_name"]),
+                         (4, "secret-1", ""))  # the --set of this run is not kept
+        code, out = self.run_cli("pull")
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing to change on this computer.", out)
+        self.assertNotIn("Took", out)
+
+    def test_the_command_explains_what_is_wrong(self):
+        code, out = self.run_cli("pull")
+        self.assertEqual(code, 0)
+        self.assertIn("The server keeps no settings for the computers yet", out)
+        with self.assertLogs("smartrecord", "ERROR") as logs:
+            code = self.run_cli("pull", "--set", "meeting_file=")[0]
+        self.assertEqual(code, 2)
+        self.assertIn("not on a server", logs.output[0])
+        self.assertEqual(config.load_config(), self.cfg)
+
+    # -- the button of the Settings window -------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def boxes(self, answer=True):
+        """The boxes the window shows, recorded: what they said, and (askokcancel) what the user answered."""
+        from smartrecord import gui
+
+        with mock.patch.object(gui.messagebox, "askokcancel", return_value=answer) as ask, \
+                mock.patch.object(gui.messagebox, "showinfo") as info, \
+                mock.patch.object(gui.messagebox, "showerror") as error:
+            yield types.SimpleNamespace(ask=ask, info=info, error=error)
+
+    def test_the_window_shows_what_would_change_and_takes_it_when_the_user_agrees(self):
+        self.server.keep_settings({**self.SHARED, "meeting_browser": "chrome"})
+        window = WindowStandIn(config.load_config())
+        window.youtube_privacy.set("public")  # typed, not saved, and not something the server keeps: left alone
+        with self.boxes() as boxes:
+            window.pull_settings()
+        question = boxes.ask.call_args.args[1]
+        self.assertIn("Take these settings from the server?", question)
+        self.assertIn("max_hours: 8 -> 4", question)
+        self.assertNotIn("secret-1", question)
+        saved = config.load_config()
+        self.assertEqual((saved["max_hours"], saved["youtube_client_secret"], saved["meeting_browser"]),
+                         (4, "secret-1", "chrome"))
+        self.assertEqual(window.app.cfg, saved)
+        self.assertEqual((window.youtube_id.get(), window.youtube_secret.get(), window.browser.get(),
+                          window.youtube_privacy.get()), ("id-1.apps.example.com", "secret-1", "chrome", "public"))
+        self.assertIn("Took 6 setting(s) from the server.", boxes.info.call_args.args[1])
+        self.assertNotIn("Click Save", boxes.info.call_args.args[1])  # the address typed is the one that is saved
+        boxes.error.assert_not_called()
+        self.assertEqual([call.kwargs for call in window.pull_button.configure.call_args_list],
+                         [{"state": "disabled"}, {"state": "normal"}])
+
+    def test_the_window_shows_the_channel_it_was_connected_to(self):
+        self.server.keep_settings({"youtube_token": CHANNEL})
+        window = WindowStandIn(config.load_config())
+        with self.boxes() as boxes:
+            window.pull_settings()
+        question = boxes.ask.call_args.args[1]
+        self.assertIn("youtube_token: (none) -> (channel: My channel)", question)
+        self.assertNotIn("refresh-1", question)
+        self.assertEqual(window.youtube_status.get(), "Connected to: My channel")
+
+    def test_the_window_changes_nothing_when_the_user_says_no(self):
+        self.server.keep_settings(self.SHARED)
+        window = WindowStandIn(config.load_config())
+        with self.boxes(answer=False) as boxes:
+            window.pull_settings()
+        self.assertEqual(config.load_config(), self.cfg)
+        self.assertEqual((window.youtube_id.get(), window.app.cfg), ("", self.cfg))
+        boxes.info.assert_not_called()
+        self.assertEqual(window.pull_button.configure.call_args.kwargs, {"state": "normal"})
+
+    def test_the_window_uses_the_address_and_key_typed_in_it_and_does_not_save_them(self):
+        config.save_config({**self.cfg, "meeting_file": "", "meeting_server_key": ""})  # a computer being set up
+        self.server.keep_settings({"max_hours": 4})
+        window = WindowStandIn(config.load_config())
+        window.file.set(f' "{self.server.url}" ')
+        window.server_key.set(KEY)
+        with self.boxes() as boxes:
+            window.pull_settings()
+        saved = config.load_config()
+        self.assertEqual((saved["max_hours"], saved["meeting_file"], saved["meeting_server_key"]), (4, "", ""))
+        self.assertIn("Click Save to keep the server address and key", boxes.info.call_args.args[1])
+
+    def test_the_window_says_when_there_is_nothing_to_take(self):
+        window = WindowStandIn(config.load_config())
+        with self.boxes() as boxes:
+            window.pull_settings()
+        boxes.ask.assert_not_called()
+        self.assertIn("keeps no settings for the computers yet", boxes.info.call_args.args[1])
+        self.server.keep_settings({"max_hours": 8})
+        with self.boxes() as boxes:
+            window.pull_settings()
+        boxes.ask.assert_not_called()
+        self.assertIn("already has the settings of the server", boxes.info.call_args.args[1])
+        self.assertIn("Already the same here: max_hours", boxes.info.call_args.args[1])
+
+    def test_the_window_explains_a_server_that_cannot_be_used(self):
+        window = WindowStandIn(config.load_config())
+        window.server_key.set("wrong")
+        with self.boxes() as boxes:
+            window.pull_settings()
+        self.assertIn("could not be taken: the server refused the key", boxes.error.call_args.args[1])
+        boxes.ask.assert_not_called()
+        self.assertEqual(window.pull_button.configure.call_args.kwargs, {"state": "normal"})  # it can be tried again
+        window.file.set("")
+        with self.boxes() as boxes:
+            window.pull_settings()
+        self.assertIn("not on a server", boxes.error.call_args.args[1])
+
+    def test_a_window_that_was_closed_meanwhile_is_not_touched(self):
+        self.server.keep_settings(self.SHARED)
+        window = WindowStandIn(config.load_config())
+        window.exists = False
+        with self.boxes() as boxes:
+            window._offer_pull(config.fetch_pull(self.cfg))
+            window._pull_failed("anything")
+        for box in (boxes.ask, boxes.info, boxes.error):
+            box.assert_not_called()
+        self.assertEqual(config.load_config(), self.cfg)
 
 
 class OnServer:
