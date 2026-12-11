@@ -423,7 +423,7 @@ def remove_meeting(meeting_id: str, cfg: dict) -> bool:
     if meeting_id in config.load_local().copies:
         config.forget(meeting_id)
         uninstall(meeting_id)
-    return existed[0]
+    return existed[-1]  # what the last try saw: a server makes the change again when another computer was faster
 
 
 def sync(cfg: dict) -> list[str]:

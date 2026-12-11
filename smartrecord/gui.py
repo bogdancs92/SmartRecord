@@ -55,7 +55,7 @@ def _start_list_from(old_cfg: dict, new_cfg: dict) -> int:
     try:
         return config.start_list_from(old_cfg, new_cfg)
     except config.ListError as exc:
-        raise config.ListError("The meeting list cannot be put in that file, so the setting is not changed:\n\n"
+        raise config.ListError("The meeting list cannot be put there, so the setting is not changed:\n\n"
                                f"{exc}") from None
 
 
@@ -501,8 +501,8 @@ class App(tk.Tk):
         elif config.is_shared(self.cfg):
             self.shared_var.set(f"Meeting list: {path}   (looked at every minute)")
         else:
-            self.shared_var.set(f"Meeting list kept on this PC: {path}   (Settings: choose a file the other "
-                                "computers can reach)")
+            self.shared_var.set(f"Meeting list kept on this PC: {path}   (Settings: choose a file or a server the "
+                                "other computers can reach)")
         self.computer_tree.delete(*self.computer_tree.get_children())
         for name in shown.computers:
             kind, doing = shown.doing(name)
@@ -810,7 +810,8 @@ class App(tk.Tk):
 
 
 class SettingsWindow(tk.Toplevel):
-    """Which file holds the meeting list, how meetings open, and the YouTube channel recordings can be uploaded to."""
+    """Where the meeting list is kept (a file, or a server), how meetings open, and the YouTube channel recordings can
+    be uploaded to."""
 
     def __init__(self, app: App) -> None:
         super().__init__(app)
@@ -820,25 +821,29 @@ class SettingsWindow(tk.Toplevel):
             self.iconbitmap(default=str(ICON))
         self.transient(app)
         self.file = tk.StringVar(value=app.cfg.get("meeting_file", ""))
-        box = ttk.LabelFrame(self, text=" Meeting list file ", padding=10)
+        self.server_key = tk.StringVar(value=app.cfg.get("meeting_server_key", ""))
+        box = ttk.LabelFrame(self, text=" Meeting list ", padding=10)
         box.pack(fill="both", expand=True, padx=12, pady=(12, 6))
         box.columnconfigure(1, weight=1)
-        ttk.Label(box, text="File").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(box, text="File or server address").grid(row=0, column=0, sticky="w", padx=(0, 8))
         entry = ttk.Entry(box, textvariable=self.file, width=64)
         entry.grid(row=0, column=1, sticky="ew")
         entry.focus_set()
         buttons = ttk.Frame(box)
-        buttons.grid(row=1, column=1, sticky="w", pady=(6, 0))
+        buttons.grid(row=1, column=1, sticky="ew", pady=(6, 0))
         ttk.Button(buttons, text="Choose a file...", command=self.choose_file).pack(side="left")
         ttk.Button(buttons, text="Keep on this PC only", command=lambda: self.file.set("")).pack(side="left", padx=6)
+        ttk.Entry(buttons, textvariable=self.server_key, width=18, show="\u2022").pack(side="right")
+        ttk.Label(buttons, text="Server key (for a server)").pack(side="right", padx=(12, 6))
         explanation = (
-            "Choose the file that holds the meeting list, for example \\\\NAS\\Share\\meeting-list.json (it may not "
-            "exist yet: it is created). Choose the same file on each computer.\n\n"
-            "The file holds the computers that use it and the meetings. When you schedule a meeting you choose which "
+            "A file every computer can reach, for example \\\\NAS\\Share\\meeting-list.json (created if missing), or "
+            "a SmartRecord server, for example https://yourdomain.com/smartrecord, with its key. Choose the same on "
+            "each computer.\n\n"
+            "The list holds the computers that use it and the meetings. When you schedule a meeting you choose which "
             "computer records it, and you can change that in the list. The dot in front of a meeting is orange until "
-            "that computer has scheduled it, then green. Each computer looks at the file every minute while "
+            "that computer has scheduled it, then green. Each computer looks at the list every minute while "
             "SmartRecord is open, and when you click Refresh.\n\n"
-            "While a computer records, however the recording was started, it also writes in the file what it is "
+            "While a computer records, however the recording was started, it also writes in the list what it is "
             "doing, and the list of computers shows it: a red dot while it records, an amber dot while it waits for "
             "the start."
         )
@@ -977,7 +982,8 @@ class SettingsWindow(tk.Toplevel):
     def save(self) -> None:
         text = self.file.get().strip().strip('"').strip()
         cfg = config.load_config()
-        new_cfg = {**cfg, "meeting_file": text, "meeting_browser": self.browser.get(),
+        new_cfg = {**cfg, "meeting_file": text, "meeting_server_key": self.server_key.get().strip(),
+                   "meeting_browser": self.browser.get(),
                    "youtube_client_id": self.youtube_id.get().strip(),
                    "youtube_client_secret": self.youtube_secret.get().strip(),
                    "youtube_privacy": self.youtube_privacy.get()}
@@ -1007,9 +1013,8 @@ class SettingsWindow(tk.Toplevel):
         self.app.cfg = new_cfg
         self.app.check_list()
         if copied:
-            messagebox.showinfo("SmartRecord",
-                                f"{copied} meeting(s) were copied to the new file:\n{config.list_file(new_cfg)}",
-                                parent=self)
+            messagebox.showinfo("SmartRecord", f"{copied} meeting(s) were copied to the new meeting list:\n"
+                                f"{config.list_file(new_cfg)}", parent=self)
         problem = browser.choose(new_cfg)[1]  # the browser chosen cannot be used on this PC: say so now, not at 14:00
         if problem:
             messagebox.showwarning("SmartRecord", problem, parent=self)

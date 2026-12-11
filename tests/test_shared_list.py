@@ -73,13 +73,18 @@ class SharedListTests(unittest.TestCase):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.root = Path(root.name)
-        self.path = self.root / "share" / "meeting-list.json"
-        self.path.parent.mkdir()  # the folder exists, so the list can be reached
-        self.cfg = {**CFG, "meeting_file": str(self.path)}
-        self.gone = {**CFG, "meeting_file": str(self.root / "gone" / "deeper" / "meeting-list.json")}  # unreachable
+        self.path, self.cfg, self.gone = self.where_the_list_is()
         self.schtasks = {name: FakeSchtasks() for name in ("PC-A", "PC-B")}
         self.enterContext(mock.patch.object(scheduler, "program_command", return_value=(PROGRAM, [])))
         self.enterContext(self.on("PC-A"))
+
+    def where_the_list_is(self):
+        """The meeting list (what config.list_file gives), the settings that choose it, and settings that choose a place
+        that cannot be reached. tests/test_server.py puts the list on a server instead, and replays these tests."""
+        path = self.root / "share" / "meeting-list.json"
+        path.parent.mkdir()  # the folder exists, so the list can be reached
+        return (path, {**CFG, "meeting_file": str(path)},
+                {**CFG, "meeting_file": str(self.root / "gone" / "deeper" / "meeting-list.json")})
 
     @contextlib.contextmanager
     def on(self, name):

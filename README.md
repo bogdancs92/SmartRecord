@@ -172,9 +172,11 @@ Microsoft Edge); the installer and `setup.bat` include everything else. Both are
 
 ## Several computers: the shared meeting list
 
-Everything is in **one file**, the meeting list. Choose it in **Settings** (for example `\\NAS\Share\meeting-list.json`:
-the same file on each computer; it is created if it does not exist). It holds the **computers** that use it and the
-**meetings**. Without a shared file, the list stays on this PC.
+Everything is in **one list**, the meeting list: a file, or a small server of your own. Choose it in **Settings**: a
+file (for example `\\NAS\Share\meeting-list.json`: the same file on each computer; it is created if it does not exist),
+or the address of a [SmartRecord server](#the-list-on-a-web-server-instead-of-a-file) with its key (for example
+`https://yourdomain.com/smartrecord`). It holds the **computers** that use it and the **meetings**. Without a shared
+list, it stays on this PC.
 
 - **You choose which computer records each meeting**: in the **Recorded by** box when you schedule it, or later with
   **Selected meeting is recorded by ... Change**.
@@ -200,17 +202,28 @@ the same file on each computer; it is created if it does not exist). It holds th
 - **A computer only answers while SmartRecord is open on it** (the window can stay minimized). A meeting scheduled
   earlier is recorded even when the window is closed, but a *new* assignment, or a change, waits for the window of
   that computer to look at the list. That is what an orange dot means.
-- If the file cannot be reached (network down, another computer off), recordings still happen: each computer keeps its
-  own copy of the meetings it scheduled. Nothing is changed on this PC while the list cannot be read.
-- Changing the file in **Settings** starts the new file as a copy of the current list, if it does not exist yet. An
-  existing file is used as it is.
+- If the list cannot be reached (network down, another computer off, the server down), recordings still happen: each
+  computer keeps its own copy of the meetings it scheduled. Nothing is changed on this PC while the list cannot be read.
+- Changing the file or the server in **Settings** starts the new one as a copy of the current list, if it does not exist
+  yet (a new server is empty). An existing list is used as it is.
 - **Remove selected** deletes a meeting from the list; each computer drops its entry at its next look. If its recording
   was uploaded to YouTube, it also asks whether to delete the recording file on this computer (the video on YouTube is
   not touched).
 - A meeting that is over stays in the list (grey) until you remove it. It is not recorded again.
-- Changes are made one computer at a time (a small `.lock` file next to the list), always on the latest content of the
-  file, so two computers never lose each other's changes. The file is plain JSON: you can read it, and remove a
-  computer that no longer exists from its `computers` list by hand.
+- Changes are made one computer at a time (a small `.lock` file next to the list; a server refuses a change made on an
+  older version of the list, and the computer redoes it on the latest one), always on the latest content of the list,
+  so two computers never lose each other's changes. The list is plain JSON: you can read it, and remove a computer that
+  no longer exists from its `computers` list by hand (on a server: in `data\meeting-list.php`, below its first line).
+
+### The list on a web server instead of a file
+
+The `server\` folder holds a small PHP program for an ordinary web host (written for o2switch; no database). Its
+`api.php` is what SmartRecord talks to, and its `index.php` is a **web page at the same address**, to see and edit the
+list from any browser, a phone too: the meetings with their dot, what each computer is doing, and add / edit / delete.
+The computers then need no shared drive, only the internet. Upload the folder, copy `config.sample.php` to `config.php`
+with a key of your own, and enter the address and the key in **Settings** on each computer. Everything described above
+works the same. The key is the only lock: an address that sends 10 different wrong keys within 15 minutes is refused
+for the next 15 minutes. The steps, the API and what was tested: [server\README.md](server/README.md).
 
 ## Upload recordings to YouTube
 
@@ -249,12 +262,13 @@ network glitch is retried); it is never started automatically.
 
 ## Settings (`config.json`)
 
-The **Settings** button of the window chooses the meeting list file. Its *Other settings* button opens the
-file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
+The **Settings** button of the window chooses the meeting list (a file, or a server with its key). Its *Other settings*
+button opens the file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `meeting_file` | `""` = list kept on this PC (`meeting-list.json`) | The meeting list file, which every computer can reach (choose it with **Settings** in the window) |
+| `meeting_file` | `""` = list kept on this PC (`meeting-list.json`) | The meeting list, which every computer can reach: a file, or the address of a SmartRecord server (`https://...`). Choose it with **Settings** in the window |
+| `meeting_server_key` | `""` | The key of the server when `meeting_file` is an address: the one in the server's `config.php`. It is kept here as plain text, so anybody who can read `config.json` has it. Set it in **Settings** |
 | `recordings_dir` | `""` = `Videos\SmartRecord` | Where files are saved |
 | `display_name` | `""` | Name shown in Zoom if you are not signed in |
 | `meeting_browser` | `default` | How meetings open: `default` (as Windows opens the link), `chrome` (Google Chrome, new empty profile, full screen) or `inapp` (SmartRecord's own browser, full screen). Choose it in **Settings**. See [Open meetings in a full-screen browser](#open-meetings-in-a-full-screen-browser) |
@@ -323,9 +337,11 @@ file (installed program: `%LOCALAPPDATA%\SmartRecord\config.json`).
   `true` in `config.json`. If the icon is missing after Windows Explorer was restarted, it comes back within
   seconds.
 - **"Problem with the meeting list"** (the line above the list): the file cannot be reached (network down, share
-  not available), or it cannot be read (it was edited by hand and is no longer valid JSON: the message says so).
-  Nothing is changed while it cannot be read, and recordings still use this PC's copies. Fix the file or the
-  connection, then click **Refresh**.
+  not available), or it cannot be read (it was edited by hand and is no longer valid JSON: the message says so). With
+  a server, the message says what it answered, for example *the server refused the key: check the server key in
+  Settings* or *the server cannot be reached* ([server\README.md](server/README.md) lists them). Nothing is changed
+  while the list cannot be read, and recordings still use this PC's copies. Fix the file or the connection, then
+  click **Refresh**.
 - **A dot stays orange**: the computer chosen for that meeting has not looked at the list yet. SmartRecord must be
   open on it (it can be minimized). If the Status column names a problem (for example *Access is denied*), that is
   what Windows answered on that computer when it tried to schedule the meeting.
@@ -370,7 +386,7 @@ local.json           this PC's own copy of the meetings it scheduled (not in git
 recordings.json      which recording file belongs to a meeting (on this PC; used by the Upload button)
 youtube_token.json   the connected YouTube channel's token (not in git: it grants uploads)
 client_secret.json   optional Google OAuth client (not in git)
-meeting-list.json    the meeting list when no shared file is set (not in git); with a shared file, that file is the list
+meeting-list.json    the meeting list when no shared list is set (not in git); with a shared file or a server, that is the list
 logs\                one log per session
 smartrecord\         the program (Python): session.py (logic), recorder.py (ffmpeg),
                      winaudio.py (Windows sound), scheduler.py (Task Scheduler, meeting list), activity.py (what a
@@ -378,6 +394,9 @@ smartrecord\         the program (Python): session.py (logic), recorder.py (ffmp
                      browser.py (full-screen browser windows), youtube.py (OAuth + resumable upload),
                      recordings.py (which file belongs to a meeting), gui.py, cli.py
 browser\             temporary data of a browser window, deleted at the end of each session (not in git)
+server\              the meeting list on a web host (PHP, for o2switch): api.php (what SmartRecord talks to), index.php
+                     (the web page), config.sample.php; it is uploaded to the host, not installed (server\README.md)
 packaging\           PyInstaller recipe, Inno Setup script, icon generator, notices (used by build.bat)
 tests\               unit tests: .venv\Scripts\python -m unittest discover -s tests -t .
+                     (the tests of server\ need PHP, those of its page also Node.js: without them they are skipped)
 ```

@@ -9,6 +9,10 @@ until then.
 Every computer looks at the file every minute and changes it only when it has something to report. A change is made
 on the latest content of the file, one computer at a time (a lock file next to the list), so changes are not lost.
 
+Instead of a file, "meeting_file" can be the address of a SmartRecord server (server/): the list is then kept there, with
+a web page to see and edit it. The key the server asks for is in "meeting_server_key". Nothing else changes: the list
+is read and changed in the same way (read_list, update_list); only where it is kept differs (see ServerList).
+
 A computer that runs a recording session, started by a meeting or by hand, also writes what it is doing ("activity":
 waiting for the start, recording...) so that the other computers can see it (activity.py).
 
@@ -19,15 +23,19 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import http.client
 import json
 import logging
 import os
 import platform
+import random
 import re
 import secrets
 import sys
 import time
 import unicodedata
+import urllib.error
+import urllib.request
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -57,10 +65,14 @@ YOUTUBE_CLIENT_FILE = DATA_DIR / "client_secret.json"
 YOUTUBE_PRIVACY = ("private", "unlisted", "public")
 LOCK_WAIT_SECONDS = 10  # how long a change waits for another computer to finish its own
 LOCK_STALE_SECONDS = 120  # a lock this old was left by a computer that stopped in the middle of a change
+SERVER_TIMEOUT_SECONDS = 10  # how long a request to the server waits for its answer
+SERVER_TRIES = 8  # how often a change is made again because another computer changed the list at the same moment
+SERVER_ADDRESS = re.compile(r"^https?://", re.IGNORECASE)
 
 # Every setting is documented in README.md.
 DEFAULT_CONFIG: dict = {
     "meeting_file": "",  # the meeting list file, shared by the computers; "" = a list kept on this PC
+    "meeting_server_key": "",  # the key of the SmartRecord server, when "meeting_file" is the address of one
     "recordings_dir": "",
     "display_name": "",
     "meeting_browser": "default",  # how meetings open: "default" (as Windows opens the link), "chrome" or "inapp"
@@ -235,11 +247,14 @@ class ListError(OSError):
 
 # -- the meeting list file -------------------------------------------------------------------------------------------
 
-def list_file(cfg: dict) -> Path:
-    """The meeting list file: the one in the "meeting_file" setting, or this computer's own file."""
+def list_file(cfg: dict) -> Path | ServerList:
+    """Where the meeting list is kept: the file in the "meeting_file" setting, this computer's own file when that is
+    empty, or a SmartRecord server when it is an address (http:// or https://)."""
     setting = str(cfg.get("meeting_file") or "").strip().strip('"').strip()
     if not setting:
         return DEFAULT_LIST_FILE
+    if SERVER_ADDRESS.match(setting):
+        return ServerList(setting.rstrip("/"), str(cfg.get("meeting_server_key") or "").strip())
     path = Path(os.path.expandvars(setting)).expanduser()
     return path if path.is_absolute() else DATA_DIR / path
 
@@ -280,10 +295,20 @@ def _content(listing: MeetingList) -> dict:
             "meetings": [asdict(m) for m in sorted(listing.meetings, key=lambda m: (m.start, m.id))]}
 
 
-def read_list(path: Path) -> MeetingList:
-    """Reads the meeting list file. Raises ListError when it cannot be reached or read: then nothing may be concluded
-    from it. A file that does not exist yet is an empty list, if its folder (or the folder above it, which is then
-    where the list's folder is created) can be reached."""
+def _list_from(data: dict) -> MeetingList:
+    """The meeting list a JSON document holds. Raises ValueError, TypeError, KeyError or AttributeError when the
+    document is not one."""
+    return MeetingList([str(name) for name in data["computers"]],
+                       [_meeting_from(item) for item in data["meetings"]],
+                       _activity_from(data.get("activity")))
+
+
+def read_list(path: Path | ServerList) -> MeetingList:
+    """Reads the meeting list (a file, or a server). Raises ListError when it cannot be reached or read: then nothing
+    may be concluded from it. A file that does not exist yet is an empty list, if its folder (or the folder above it,
+    which is then where the list's folder is created) can be reached."""
+    if isinstance(path, ServerList):
+        return path.read()
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -293,10 +318,7 @@ def read_list(path: Path) -> MeetingList:
     except OSError as exc:
         raise ListError(f"could not read {path}: {exc.strerror or exc}") from exc
     try:
-        data = json.loads(text)
-        return MeetingList([str(name) for name in data["computers"]],
-                           [_meeting_from(item) for item in data["meetings"]],
-                           _activity_from(data.get("activity")))
+        return _list_from(json.loads(text))
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         raise ListError(f"{path} is damaged ({exc}); fix or delete it") from exc
 
@@ -362,10 +384,12 @@ def _one_at_a_time(path: Path):
             lock.unlink(missing_ok=True)
 
 
-def update_list(path: Path, change) -> MeetingList:
-    """Applies change(list) to the latest content of the file and saves the result when it is different. Computers take
+def update_list(path: Path | ServerList, change) -> MeetingList:
+    """Applies change(list) to the latest content of the list and saves the result when it is different. Computers take
     turns, so a change made at the same moment by another computer is not lost. Whatever change() raises leaves the
-    file as it was. Returns the list as it is now."""
+    list as it was. Returns the list as it is now."""
+    if isinstance(path, ServerList):
+        return path.update(change)
     _ensure_folder(path)
     with _one_at_a_time(path):
         listing = read_list(path)
@@ -412,6 +436,135 @@ def start_list_from(old_cfg: dict, new_cfg: dict) -> int:
 
     update_list(new_path, copy_all)
     return len(old.meetings)
+
+
+# -- the meeting list on a server ------------------------------------------------------------------------------------
+
+class _Conflict(Exception):
+    """The server refused a change: another computer changed the list since it was read."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is an error here: the key must not follow a request to an address the user did not choose."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _why(exc: BaseException) -> str:
+    """Why a request failed, in words a person can read."""
+    reason = getattr(exc, "reason", exc)  # a URLError keeps the cause in .reason
+    if isinstance(reason, TimeoutError):
+        return f"no answer within {SERVER_TIMEOUT_SECONDS} seconds"
+    return str(getattr(reason, "strerror", None) or reason)
+
+
+@dataclass(frozen=True)
+class ServerList:
+    """The meeting list kept on a SmartRecord server (server/api.php, a PHP file for a web host) instead of in a file;
+    read_list and update_list use it as they use a file. The server holds one document, the same as the file, with a
+    revision: GET api.php reads it, POST api.php replaces it. A change is made on the latest revision. When another
+    computer changed the list at the same moment the server refuses it, and it is made again on what that computer
+    left: no change is lost, as with the lock file of a shared file."""
+
+    url: str  # the server's address, without a slash at the end
+    key: str = field(default="", repr=False, compare=False)  # what the server asks for (never shown)
+
+    def __str__(self) -> str:
+        return self.url
+
+    @property
+    def endpoint(self) -> str:
+        """Where the API is: api.php next to the web page (an address that already ends with .php is used as it is)."""
+        return self.url if self.url.lower().endswith(".php") else f"{self.url}/api.php"
+
+    def is_dir(self) -> bool:
+        return False
+
+    def exists(self) -> bool:
+        """True when the server already holds a list: a new server holds an empty one."""
+        listing = self.read()
+        return bool(listing.computers or listing.meetings)
+
+    def read(self) -> MeetingList:
+        return self._parse(self._ask("GET")[0])
+
+    def update(self, change) -> MeetingList:
+        """What update_list does, on the server. Raises ListError when the list cannot be read or saved."""
+        for _ in range(SERVER_TRIES):
+            data, revision = self._ask("GET")
+            listing = self._parse(data)
+            before = _content(listing)
+            change(listing)
+            after = _content(listing)
+            if after == before:
+                return listing
+            if not revision:
+                raise ListError("the server did not say which version of the list this is: is that the address of a "
+                                "SmartRecord server?")
+            try:
+                self._ask("POST", after, revision)
+            except _Conflict:
+                time.sleep(random.uniform(0.05, 0.3))  # so that two computers do not collide again at once
+                continue
+            return listing
+        raise ListError("could not change the list on the server: other computers keep changing it. Try again in a "
+                        "moment")
+
+    def _parse(self, data) -> MeetingList:
+        try:
+            return _list_from(data)
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ListError(f"the server did not answer with a meeting list ({exc}): is that the address of a "
+                            "SmartRecord server?") from exc
+
+    def _ask(self, method: str, content: dict | None = None, revision: str = "") -> tuple[dict, str]:
+        """One request to the server. Returns the JSON it answered and the revision of the list (its ETag). Raises
+        _Conflict when a change was refused because the list had changed, and ListError for anything else."""
+        # The key travels in a header of its own: some web hosts do not pass "Authorization" on to PHP.
+        headers = {"X-SmartRecord-Key": self.key, "Accept": "application/json", "User-Agent": "SmartRecord"}
+        body = None
+        if content is not None:
+            body = json.dumps(content, ensure_ascii=False).encode("utf-8")
+            headers.update({"Content-Type": "application/json; charset=utf-8", "If-Match": revision})
+        try:
+            request = urllib.request.Request(self.endpoint, body, headers, method=method)
+            with _OPENER.open(request, timeout=SERVER_TIMEOUT_SECONDS) as answer:
+                raw, etag = answer.read(), answer.headers.get("ETag", "")
+        except urllib.error.HTTPError as exc:  # the server answered, with a refusal
+            try:
+                if exc.code == 412:
+                    raise _Conflict from None
+                raise ListError(self._refusal(exc)) from None
+            finally:
+                exc.close()
+        except (OSError, http.client.HTTPException) as exc:  # a URLError is an OSError
+            raise ListError(f"the server cannot be reached: {_why(exc)}") from exc
+        except ValueError as exc:  # an address urllib cannot use
+            raise ListError(f"this cannot be used as the address of a server ({exc})") from exc
+        try:
+            return json.loads(raw.decode("utf-8")), etag
+        except ValueError:
+            raise ListError("the server did not answer with a meeting list: is that the address of a SmartRecord "
+                            "server?") from None
+
+    @staticmethod
+    def _refusal(exc: urllib.error.HTTPError) -> str:
+        """What a refusal from the server means."""
+        if exc.code == 401:
+            return "the server refused the key: check the server key in Settings"
+        if exc.code == 403:  # api.php answers a wrong key with 401: a 403 is the web host (a firewall) refusing the request
+            return "the server answered 403: the web host refused the request (a firewall?), it is not the key"
+        if 300 <= exc.code < 400:
+            return f"the server sends us to {exc.headers.get('Location') or 'another address'}: use that address in " \
+                   "Settings"
+        said = ""
+        with contextlib.suppress(OSError, ValueError, AttributeError, http.client.HTTPException):
+            said = str(json.loads(exc.read().decode("utf-8")).get("error") or "")
+        return f"the server answered {exc.code}: {said or exc.reason}"
 
 
 # -- this computer's own copy ----------------------------------------------------------------------------------------

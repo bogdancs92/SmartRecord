@@ -17,6 +17,10 @@ recordings.json
 youtube_token.json
 client_secret.json
 
+# the meeting-list server (server/): its key and its list stay on the web host
+server/config.php
+server/data/
+
 # build output (build.bat): the installer ends up in dist/
 build/
 dist/
