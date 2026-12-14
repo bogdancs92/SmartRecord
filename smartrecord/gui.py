@@ -62,7 +62,7 @@ def _start_list_from(old_cfg: dict, new_cfg: dict) -> int:
 def keep_on_desktop(window: tk.Tk | tk.Toplevel) -> None:
     """Puts the whole window on the desktop: inside the desktop area of its screen, which is the screen without the
     taskbar. Some PCs open it with its bottom (the buttons) under the taskbar. A window bigger than that area is made
-    smaller, and its minimum size with it."""
+    smaller, and its minimum size with it; it cannot be made bigger than that area either."""
     window.update_idletasks()  # the window is on the screen, placed by Windows
     frame = int(window.wm_frame(), 16)  # the outer window: with the title bar and the borders
     area = winutil.work_area(frame)
@@ -76,6 +76,7 @@ def keep_on_desktop(window: tk.Tk | tk.Toplevel) -> None:
     min_w, min_h = window.minsize()
     width, height = min(window.winfo_width(), max_w), min(window.winfo_height(), max_h)
     window.minsize(min(min_w, max_w), min(min_h, max_h))
+    window.maxsize(max_w, max_h)  # Tk's own limit is the primary screen, which may be smaller than this desktop
     x = min(max(x0, left), right - width - border_w)
     y = min(max(y0, top), bottom - height - border_h)
     window.geometry(f"{width}x{height}+{x}+{y}")
@@ -899,6 +900,7 @@ class SettingsWindow(tk.Toplevel):
         if ICON.exists():
             self.iconbitmap(default=str(ICON))
         self.transient(app)
+        self.maxsize(10000, 10000)  # Tk would keep it within the primary screen: keep_on_desktop sets the real limit
         scroll = ScrollFrame(self, unit=app.px(20))  # on a small screen all of this does not fit: it scrolls
         body = scroll.body
         self.file = tk.StringVar(value=app.cfg.get("meeting_file", ""))
