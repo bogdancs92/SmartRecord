@@ -638,7 +638,7 @@ class TrayIconTests(unittest.TestCase):
 
     def test_icons_have_the_right_size_and_transparent_corners(self):
         for size in (16, 20, 24, 32):
-            for kind in (tray.WAITING, tray.RECORDING):
+            for kind in (tray.WAITING, tray.RECORDING, tray.IDLE):
                 with self.subTest(size=size, kind=kind):
                     pixels = tray.render(kind, size)
                     self.assertEqual(len(pixels), size * size * 4)
@@ -648,8 +648,32 @@ class TrayIconTests(unittest.TestCase):
                     self.assertEqual(alpha, 255)
                     if kind == tray.RECORDING:  # a red dot...
                         self.assertTrue(red > 200 and green < 80 and blue < 80)
+                    elif kind == tray.IDLE:  # ...a green one (nothing is recorded)...
+                        self.assertTrue(green > 180 and red < 80 and blue < 140)
                     else:  # ...or a hollow ring: the dark background in the middle
                         self.assertLess(max(red, green, blue), 60)
+
+    def test_the_icon_file_is_the_green_icon(self):
+        """smartrecord.ico (Explorer, the Start menu, the installer, the window when idle) is the idle icon, as drawn
+        by tray.render: when the drawing or its colours change, packaging/make_icon.py makes the file again."""
+        import struct
+
+        data = Path(tray.__file__).with_name("smartrecord.ico").read_bytes()
+        count = struct.unpack_from("<H", data, 4)[0]
+        self.assertEqual(count, 7)  # 16, 24, 32, 48, 64, 128 and 256 pixels
+        for index in range(count):
+            width, _height, _colours, _reserved, _planes, _bits, length, offset = struct.unpack_from(
+                "<BBBBHHII", data, 6 + 16 * index)
+            size, image = width or 256, data[offset:offset + length]
+            with self.subTest(size=size):
+                if size == 256:  # a PNG
+                    self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
+                    self.assertEqual(struct.unpack_from(">II", image, 16), (256, 256))
+                    continue
+                pixels, stride = tray.render(tray.IDLE, size), size * 4
+                rows = [pixels[start:start + stride] for start in range(0, len(pixels), stride)]
+                self.assertEqual(image[40:40 + len(pixels)], b"".join(reversed(rows)),  # a bitmap is bottom-up
+                                 "smartrecord.ico is out of date: run python packaging/make_icon.py")
 
     def test_the_structure_given_to_windows_has_the_documented_size(self):
         import ctypes
@@ -739,6 +763,104 @@ class TrayIconTests(unittest.TestCase):
             start.assert_called_once_with("Sync", setting)
             self.assertEqual(icon.calls, ["closed"])
             lock.return_value.release.assert_called_once()
+
+
+class WindowIconTests(unittest.TestCase):
+    """The SmartRecord window wears the colours of the icon next to the clock: green when nothing is recorded, amber
+    while a session waits for sound or saves, red while it records."""
+
+    @staticmethod
+    def poll(running, state=None):
+        """The icon the window asks for after one look at the session (running or not, its status file says `state`)."""
+        import json
+        import time
+        from types import SimpleNamespace
+
+        from smartrecord import gui
+
+        window = SimpleNamespace(_follow_when_done_file=mock.Mock(), status_var=mock.Mock(), stop_button=mock.Mock(),
+                                 _show_icon=mock.Mock(), after=mock.Mock(), _poll_status=mock.Mock(),
+                                 meetings={}, list_problem="", me="PC")
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(config, "STATUS_FILE", Path(folder, "status.json")), \
+                mock.patch.object(gui.winutil, "session_running", return_value=running):
+            if state is not None:
+                config.STATUS_FILE.write_text(json.dumps({"state": state, "title": "Sync", "since": time.time()}),
+                                              encoding="utf-8")
+            gui.App._poll_status(window)
+        window._show_icon.assert_called_once()
+        window.after.assert_called_once()  # the window keeps looking
+        return window._show_icon.call_args.args[0]
+
+    def test_green_when_no_session_runs(self):
+        self.assertEqual(self.poll(running=False), tray.IDLE)
+        self.assertEqual(self.poll(running=False, state="recording"), tray.IDLE)  # left by a session that was killed
+
+    def test_amber_while_a_session_waits_or_saves_and_red_while_it_records(self):
+        for state, kind in (("waiting", tray.WAITING), ("in meeting, waiting for sound", tray.WAITING),
+                            ("recording", tray.RECORDING), ("saving", tray.SAVING)):
+            with self.subTest(state=state):
+                self.assertEqual(self.poll(running=True, state=state), kind)
+
+    def test_green_again_when_the_session_is_closing_down(self):
+        self.assertEqual(self.poll(running=True, state="finished"), tray.IDLE)  # the icon next to the clock is gone too
+
+    def test_amber_when_a_session_runs_but_has_not_said_anything_yet(self):
+        self.assertEqual(self.poll(running=True), tray.WAITING)  # no status file
+
+    def test_the_window_follows_the_table_the_session_uses_for_its_own_icon(self):
+        from smartrecord.session import Session
+
+        self.assertIs(Session.ICON_STATES, tray.STATUS_KINDS)
+
+    def test_the_icon_goes_on_the_outer_window(self):
+        from types import SimpleNamespace
+
+        from smartrecord import gui
+
+        with mock.patch.object(gui.tray, "set_window_icon") as set_icon:
+            gui.App._show_icon(SimpleNamespace(wm_frame=lambda: "0x1f40"), tray.RECORDING)
+        set_icon.assert_called_once_with(0x1F40, tray.RECORDING)  # the one with the title bar (keep_on_desktop's)
+
+    def test_a_closing_window_is_not_an_error(self):
+        import tkinter
+        from types import SimpleNamespace
+
+        from smartrecord import gui
+
+        def gone():
+            raise tkinter.TclError("bad window path name")
+
+        gui.App._show_icon(SimpleNamespace(wm_frame=gone), tray.IDLE)  # the poll goes on, or stops with the window
+
+    def test_windows_gets_a_small_and_a_big_icon_of_the_kind_and_keeps_them(self):
+        user32 = tray._u32
+        hwnd = user32.CreateWindowExW(0, "Static", "SmartRecord icon test", 0, 0, 0, 0, 0, None, None, None, None)
+        self.assertTrue(hwnd)  # a window that is never shown: nothing appears on the screen
+        self.addCleanup(user32.DestroyWindow, hwnd)
+
+        def icons():
+            return tuple(user32.SendMessageW(hwnd, tray.WM_GETICON, which, 0)
+                         for which in (tray.ICON_SMALL, tray.ICON_BIG))
+
+        shown = {}
+        for kind in (tray.IDLE, tray.WAITING, tray.RECORDING):
+            with self.subTest(kind=kind):
+                tray.set_window_icon(hwnd, kind)
+                shown[kind] = icons()
+                self.assertTrue(all(shown[kind]))
+                self.assertNotEqual(shown[kind][0], shown[kind][1])  # two sizes
+        self.assertEqual(len({handle for pair in shown.values() for handle in pair}), 6)  # three colours
+        made = dict(tray._window_icons)
+        tray.set_window_icon(hwnd, tray.IDLE)
+        tray.set_window_icon(hwnd, tray.IDLE)  # the poll says it every 2 seconds: nothing new is made
+        self.assertEqual(tray._window_icons, made)
+        self.assertEqual(icons(), shown[tray.IDLE])
+
+    def test_an_icon_that_cannot_be_made_is_not_an_error(self):
+        with mock.patch.object(tray, "_make_icon", side_effect=OSError("out of memory")), \
+                mock.patch.dict(tray._window_icons, clear=True):
+            tray.set_window_icon(0, tray.RECORDING)  # the window keeps the icon it has
 
 
 class SessionReportsToTheListTests(unittest.TestCase):

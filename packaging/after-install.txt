@@ -14,6 +14,7 @@ SmartRecord is installed. Before your first recording:
 5. While a recording session runs, an icon sits next to the clock (red dot = recording,
    amber ring = waiting for sound). Double-click it to open the SmartRecord window and stop the
    recording. If you cannot see the icon, click the ^ arrow and drag it next to the clock once.
+   The icon of the SmartRecord window is green when nothing is recorded, then amber and red the same way.
 
 At meeting time the PC must be on (or asleep, with "Allow wake timers" enabled in
 Power Options) and your Windows session open and unlocked.

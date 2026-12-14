@@ -16,7 +16,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from . import __version__, browser, config, links, recordings, scheduler, winutil, youtube
+from . import __version__, browser, config, links, recordings, scheduler, tray, winutil, youtube
 
 log = logging.getLogger(__name__)
 REPEAT_KEYS = {label: key for key, label in scheduler.REPEATS.items()}
@@ -608,14 +608,24 @@ class App(tk.Tk):
         if result.problems and not quiet:
             messagebox.showerror("SmartRecord", "\n".join(result.problems), parent=self)
 
+    def _show_icon(self, kind: str) -> None:
+        """The window's icon (title bar, taskbar) wears the colours of the icon next to the clock: green when nothing is
+        recorded, amber while a session waits for sound or saves, red while it records."""
+        try:
+            tray.set_window_icon(int(self.wm_frame(), 16), kind)
+        except (tk.TclError, ValueError):  # the window is closing: the icon does not matter any more
+            pass
+
     def _poll_status(self) -> None:
         self._follow_when_done_file()  # a recording session clears the choice once it has done it
+        icon = tray.IDLE
         if winutil.session_running():
-            text = "● Recording session running"
+            text, icon = "● Recording session running", tray.WAITING
             try:
                 status = json.loads(config.STATUS_FILE.read_text(encoding="utf-8"))
                 since = datetime.fromtimestamp(status["since"]).strftime("%H:%M")
                 text = f"● {status['title']}: {status['state']} (since {since})"
+                icon = tray.STATUS_KINDS.get(status["state"], tray.IDLE)  # "finished": the session is closing down
             except (OSError, ValueError, KeyError):
                 pass
             self.status_var.set(text)
@@ -632,6 +642,7 @@ class App(tk.Tk):
                 text = "Idle. Nothing scheduled on this PC."
             self.status_var.set(text)
             self.stop_button.configure(state="disabled")
+        self._show_icon(icon)
         self.after(2000, self._poll_status)
 
     # -- actions ------------------------------------------------------------------------------------

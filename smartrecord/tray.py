@@ -4,6 +4,9 @@ It looks like a "record" button on a dark square: a red dot while recording, a h
 only waits for sound. Resting the mouse on it says what is happening; a double click opens the SmartRecord window,
 where "Stop recording" is. Plain ctypes, no extra package.
 
+The SmartRecord window wears the same icon, in a third colour for the time when nothing is recorded: a green dot
+(smartrecord.ico is that one), then amber and red like this one while a session runs (see `set_window_icon`).
+
 The icon is a bonus: whatever goes wrong here, the session goes on without it (see `start`).
 """
 from __future__ import annotations
@@ -19,8 +22,11 @@ from ctypes import wintypes
 
 log = logging.getLogger(__name__)
 
-WAITING, RECORDING, SAVING = "waiting", "recording", "saving"
-BACKGROUND, RED, AMBER = (27, 36, 51), (229, 56, 59), (255, 176, 32)  # the colours of smartrecord.ico
+WAITING, RECORDING, SAVING, IDLE = "waiting", "recording", "saving", "idle"  # IDLE: no session; only the window shows it
+BACKGROUND, RED, AMBER, GREEN = (27, 36, 51), (229, 56, 59), (255, 176, 32), (46, 204, 113)
+# What each status a session writes (status.json, see session.py) shows; any other one ("finished") shows IDLE.
+STATUS_KINDS = {"waiting": WAITING, "in meeting, waiting for sound": WAITING, "recording": RECORDING,
+                "saving": SAVING}
 HINT_OPEN = "Double-click to open the window"
 REFRESH_MS = 15_000  # the hint shows the minutes recorded so far: refreshed this often (and the icon re-added)
 WINDOW_TITLE = re.compile(r"SmartRecord \d+(\.\d+)*")  # the window's title, see App.__init__ in gui.py
@@ -32,6 +38,7 @@ WM_TRAY, WM_REFRESH = WM_APP + 1, WM_APP + 2  # WM_TRAY: what the icon sends us;
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
 SM_CXSMICON, SW_RESTORE, ASFW_ANY = 49, 9, 0xFFFFFFFF
+SM_CXICON, WM_GETICON, WM_SETICON, ICON_SMALL, ICON_BIG = 11, 0x007F, 0x0080, 0, 1  # the icons of a window
 ICON_ID, TIMER_ID = 1, 1
 
 LRESULT = ctypes.c_ssize_t
@@ -90,6 +97,8 @@ _u32.CreateIconIndirect.restype = wintypes.HICON
 _u32.CreateIconIndirect.argtypes = [ctypes.POINTER(ICONINFO)]
 _u32.DestroyIcon.argtypes = [wintypes.HICON]
 _u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+_u32.SendMessageW.restype = LRESULT
+_u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 _u32.FindWindowExW.restype = wintypes.HWND
 _u32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
 _u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -113,10 +122,11 @@ def _coverage(distance: float) -> float:
 
 
 def render(kind: str, size: int) -> bytes:
-    """The icon as size x size pixels of 4 bytes (blue, green, red, alpha), top row first."""
+    """The icon as size x size pixels of 4 bytes (blue, green, red, alpha), top row first: a green dot (IDLE), a red
+    dot (RECORDING) or an amber ring (WAITING, SAVING) on a dark rounded square."""
     centre, half, corner = size / 2, size * 0.47, size * 0.20  # dark rounded square with a small margin
     dot, stroke = size * 0.30, max(1.6, size * 0.11)
-    glyph = RED if kind == RECORDING else AMBER
+    glyph = {IDLE: GREEN, RECORDING: RED}.get(kind, AMBER)
     pixels = bytearray()
     for y in range(size):
         for x in range(size):
@@ -124,7 +134,7 @@ def render(kind: str, size: int) -> bytes:
             qx, qy = abs(px) - (half - corner), abs(py) - (half - corner)
             square = math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - corner
             distance = math.hypot(px, py)
-            if kind == RECORDING:  # a solid dot...
+            if kind in (IDLE, RECORDING):  # a solid dot...
                 paint = _coverage(distance - dot)
             else:  # ...or a hollow ring of the same size
                 paint = _coverage(abs(distance - (dot - stroke / 2)) - stroke / 2)
@@ -159,6 +169,25 @@ def _make_icon(kind: str, size: int):
     if not icon:
         raise ctypes.WinError(error)
     return icon
+
+
+_window_icons: dict[tuple[str, int], int] = {}  # made when first needed, kept until the program ends
+
+
+def set_window_icon(window: int, kind: str) -> None:
+    """Gives the window `window` (a handle) the icon of `kind` (IDLE, WAITING, SAVING or RECORDING): in its title bar, in
+    the taskbar and in Alt+Tab. Call it from the thread of that window, as often as you like. Never raises."""
+    try:
+        for which, metric in ((ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)):
+            size = _u32.GetSystemMetrics(metric) or 32  # the sizes of this display, as this program sees it
+            icon = _window_icons.get((kind, size))
+            if icon is None:
+                icon = _window_icons[kind, size] = _make_icon(kind, size)
+            current = _u32.SendMessageW(window, WM_GETICON, which, 0)
+            if (current & 0xFFFFFFFF) != (icon & 0xFFFFFFFF):  # not this one yet (or the window put its own back)
+                _u32.SendMessageW(window, WM_SETICON, which, icon)
+    except Exception:  # noqa: BLE001 - the icon is cosmetic
+        log.debug("Could not change the icon of the window", exc_info=True)
 
 
 def _elapsed(seconds: float) -> str:

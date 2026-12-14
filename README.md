@@ -23,7 +23,9 @@ automatically) and the Windows sound system.
 
 While a session runs, an **icon sits next to the clock** (bottom right of the screen): a red dot when
 SmartRecord is recording, an amber ring while it waits for sound. Rest the mouse on it to read what it is
-doing; **double-click** it to open the SmartRecord window, where *Stop recording* is.
+doing; **double-click** it to open the SmartRecord window, where *Stop recording* is. The icon of the SmartRecord
+window itself (its title bar and its button in the taskbar) wears the same colours: **green** while nothing is
+recorded, amber while a session waits for sound or saves the file, red while it records.
 
 ## Install and set up (once per PC)
 
@@ -95,6 +97,8 @@ Open **SmartRecord** from the Start menu (from the source code: double-click **`
   means recording, an amber ring means waiting for sound (or saving the file). Hover for the details,
   double-click to open this window and press *Stop recording*. Windows may put a new icon behind the **^**
   arrow: drag it next to the clock once and it stays there. `"tray_icon": false` in `config.json` switches it off.
+  This window's own icon (title bar, taskbar button) follows the session too, within two seconds: green when
+  nothing is recorded, amber while a session waits for sound or saves, red while it records.
 - **Recordings / Logs**: open the recordings folder and the log files.
 - **Upload to YouTube**: when a meeting is **Done** and its recording file is there, its line in the list has an
   **Upload** cell. Click it to upload (a percentage shows while it runs), then **▶ Watch** opens the URL. The file
@@ -416,7 +420,8 @@ meeting-list.json    the meeting list when no shared list is set (not in git); w
 logs\                one log per session
 smartrecord\         the program (Python): session.py (logic), recorder.py (ffmpeg),
                      winaudio.py (Windows sound), scheduler.py (Task Scheduler, meeting list), activity.py (what a
-                     session is doing, written into the meeting list), tray.py (icon next to the clock),
+                     session is doing, written into the meeting list), tray.py (icon next to the clock, and the
+                     window's own icon: green, amber, red),
                      browser.py (full-screen browser windows), youtube.py (OAuth + resumable upload),
                      recordings.py (which file belongs to a meeting), gui.py, cli.py
 browser\             temporary data of a browser window, deleted at the end of each session (not in git)

@@ -59,9 +59,8 @@ def silence_limits(cfg: dict) -> tuple[float, float]:
 
 class Session:
     # What the icon in the notification area shows for each status written below, and what the meeting list says
-    # this computer is doing (activity.py): the same three words.
-    ICON_STATES = {"waiting": tray.WAITING, "in meeting, waiting for sound": tray.WAITING,
-                   "recording": tray.RECORDING, "saving": tray.SAVING}
+    # this computer is doing (activity.py): the same three words. The window's icon follows the same table.
+    ICON_STATES = tray.STATUS_KINDS
 
     def __init__(self, cfg: dict, title: str, link: str | None = None, apps: set[str] | None = None,
                  meeting_id: str = ""):
