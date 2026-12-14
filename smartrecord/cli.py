@@ -208,6 +208,7 @@ def cmd_unschedule(args, cfg) -> int:
     others = scheduler.installed_ids()
     if others:
         print(f"Left {len(others)} entr{'y' if len(others) == 1 else 'ies'} of another copy of SmartRecord alone.")
+    scheduler.set_autostart(False)  # the start with Windows, when it starts this copy
     return 0
 
 
@@ -292,7 +293,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seconds", type=float, default=30)
     command("doctor", "check the setup")
     command("sync", "re-create this computer's Windows entries (after moving the folder or editing settings)")
-    command("unschedule", "remove this copy's entries from the Task Scheduler (the uninstaller does this)")
+    command("unschedule", "remove this copy's entries from the Task Scheduler and its start with Windows "
+            "(the uninstaller does this)")
     return parser
 
 

@@ -1,10 +1,13 @@
 """Builds the installable program.
 
-  dist\\SmartRecord\\                     the program (PyInstaller): SmartRecord.exe + SmartRecord-cli.exe
-  dist\\SmartRecord-Setup-<version>.exe   the installer to give to other PCs (Inno Setup)
+  dist\\SmartRecord\\                      the program (PyInstaller): SmartRecord.exe + SmartRecord-cli.exe
+  dist\\SmartRecord-Setup-<version>.exe    the installer to give to other PCs (Inno Setup)
+  dist\\SmartRecord-Update-<version>.exe   with --update, instead of the line above: a small installer that
+                                          only replaces the exe files of a PC that already has SmartRecord
 
-Run it through build.bat. It needs the project's Python environment (setup.bat). The installer needs
-Inno Setup 6 (winget install JRSoftware.InnoSetup); without it a zip of the program is made instead.
+Run it through build.bat (or build_simple.bat for --update). It needs the project's Python environment
+(setup.bat). The installers need Inno Setup 6 (winget install JRSoftware.InnoSetup); without it the full
+build makes a zip of the program instead.
 """
 from __future__ import annotations
 
@@ -37,6 +40,18 @@ def find_inno() -> Path | None:
     return next((Path(c) for c in candidates if c and Path(c).is_file()), None)
 
 
+def python_version_digits() -> str:
+    """The Python version as digits: 314 for Python 3.14. PyInstaller puts the runtime next to the libraries as
+    python314.dll, and the update setup looks for that file in the installed folder, to refuse a PC whose
+    program was packed with another Python."""
+    digits = f"{sys.version_info.major}{sys.version_info.minor}"
+    dll = PROGRAM / "_internal" / f"python{digits}.dll"
+    if not dll.is_file():
+        raise SystemExit(f"{dll} does not exist: PyInstaller packed the program differently "
+                         "than packaging/SmartRecord-update.iss expects.")
+    return digits
+
+
 def smoke_test() -> None:
     """Starts the freshly built program, with a throw-away data folder, to catch a broken package."""
     exe = PROGRAM / "SmartRecord-cli.exe"
@@ -52,13 +67,23 @@ def smoke_test() -> None:
             print("  Warning:", line[:200])
 
 
-def main() -> int:
+def main(arguments: list[str]) -> int:
+    if arguments not in ([], ["--update"]):
+        raise SystemExit("Usage: build.py [--update]   (--update: the small update setup, see build_simple.bat)")
+    update_only = bool(arguments)
+    inno = find_inno()
+    if update_only and not inno:  # say so now, not after the minutes the tests and PyInstaller take
+        raise SystemExit("Inno Setup was not found (install it: winget install JRSoftware.InnoSetup), "
+                         "so the update setup cannot be made.")
     run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", ".", cwd=ROOT)
     run(sys.executable, "-m", "PyInstaller", "packaging/SmartRecord.spec", "--noconfirm", "--clean",
         "--distpath", DIST, "--workpath", BUILD, cwd=ROOT)
     smoke_test()
-    inno = find_inno()
-    if inno:
+    if update_only:
+        run(inno, f"/DAppVersion={__version__}", f"/DPythonVersion={python_version_digits()}",
+            "packaging/SmartRecord-update.iss", cwd=ROOT)
+        result = DIST / f"SmartRecord-Update-{__version__}.exe"
+    elif inno:
         run(inno, f"/DAppVersion={__version__}", "packaging/SmartRecord.iss", cwd=ROOT)
         result = DIST / f"SmartRecord-Setup-{__version__}.exe"
     else:
@@ -66,9 +91,14 @@ def main() -> int:
               "so there is no installer. Making a zip of the program instead.")
         archive = DIST / f"SmartRecord-{__version__}-portable"
         result = Path(shutil.make_archive(str(archive), "zip", DIST, "SmartRecord"))
-    print(f"\nDone: {result} ({result.stat().st_size / 1e6:.0f} MB)")
+    print(f"\nDone: {result} ({result.stat().st_size / 1e6:.1f} MB)")
+    if update_only:
+        print("It only replaces SmartRecord.exe and SmartRecord-cli.exe on a PC that already has SmartRecord, "
+              "installed with a full setup. That is enough while nothing else changed since that setup:\n"
+              "no new library with DLLs, no other Python or PyInstaller version, no new ffmpeg. "
+              "If something did, build the full setup with build.bat.")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

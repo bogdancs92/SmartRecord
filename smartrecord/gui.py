@@ -136,6 +136,9 @@ class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(f"SmartRecord {__version__}")  # tray.py finds this window by its title: keep the format
+        self.protocol("WM_DELETE_WINDOW", self._on_close)  # the X button minimizes the window: see _on_close
+        for key in ("<Control-q>", "<Control-Q>"):  # Caps Lock gives the capital letter
+            self.bind_all(key, self._quit_app)  # Ctrl+Q closes SmartRecord for good: see _quit_app
         if ICON.exists():
             self.iconbitmap(default=str(ICON))  # also used by the other windows
         self.ui_scale = self.winfo_fpixels("1i") / 96  # 1.25 on a display scaled to 125 %
@@ -226,6 +229,20 @@ class App(tk.Tk):
 
     def _show_error(self, text: str) -> None:
         messagebox.showerror("SmartRecord", text, parent=self)
+
+    def _on_close(self) -> None:
+        """The X button (and Alt+F4) minimizes the window instead of closing it. SmartRecord keeps running: the meetings
+        and the recordings do not need the window open, and it stays on the taskbar to be opened again."""
+        self.iconify()
+
+    def _quit_app(self, _event=None) -> None:
+        """Ctrl+Q closes SmartRecord for good (the X button only minimizes it). A recording keeps going: it runs in
+        its own process. An upload runs in this window's process, so closing would stop it: that asks first."""
+        if self._uploads and not messagebox.askyesno(
+                "SmartRecord", "A recording is still uploading to YouTube. Closing SmartRecord stops the upload.\n\n"
+                "Close anyway?", parent=self):
+            return
+        self.destroy()
 
     # -- layout -------------------------------------------------------------------------------------
     def _build_form(self) -> None:
@@ -928,6 +945,13 @@ class SettingsWindow(tk.Toplevel):
             ttk.Label(choices, text=unusable, foreground="#b45f06", wraplength=self.app.px(620),
                       justify="left").pack(anchor="w")
 
+        startup = ttk.LabelFrame(body, text=" Start with Windows ", padding=10)
+        startup.pack(fill="x", padx=12, pady=6)
+        self.autostart_var = tk.BooleanVar(value=scheduler.autostart_enabled())  # this copy, see scheduler.py
+        ttk.Checkbutton(startup, text="Start SmartRecord automatically when Windows starts",
+                        variable=self.autostart_var).pack(anchor="w")
+        ttk.Label(startup, text="The window opens by itself at sign-in. Scheduled meetings do not depend on it.",
+                  foreground="gray").pack(anchor="w", padx=(self.app.px(24), 0))
         youtube_box = ttk.LabelFrame(body, text=" Upload to YouTube ", padding=10)
         youtube_box.pack(fill="x", padx=12, pady=6)
         youtube_box.columnconfigure(1, weight=1)
@@ -1134,6 +1158,10 @@ class SettingsWindow(tk.Toplevel):
         except OSError as exc:
             messagebox.showerror("SmartRecord", f"The setting could not be saved: {exc}", parent=self)
             return
+        try:
+            scheduler.set_autostart(self.autostart_var.get())
+        except OSError as exc:
+            messagebox.showwarning("SmartRecord", f"The start with Windows could not be changed: {exc}", parent=self)
         self.app.cfg = new_cfg
         self.app.check_list()
         if copied:

@@ -35,7 +35,8 @@ recorded, amber while a session waits for sound or saves the file, red while it 
      Start menu entry (and a desktop icon if you tick it).
    - It is not code-signed, so Windows may say "Windows protected your PC": click **More info**, then
      **Run anyway**. (Only a code-signing certificate removes that warning.)
-   - Update: run a newer installer. Settings and meetings are kept.
+   - Update: run a newer installer. Settings and meetings are kept. When only the program changed, the small
+     `SmartRecord-Update-<version>.exe` (`build_simple.bat`) is enough on a PC that already has SmartRecord.
    - Uninstall: Windows Settings > Apps. It also removes the meetings from the Windows Task Scheduler and
      asks whether to delete your settings, meeting list and logs. Recordings and a shared meeting list file are never deleted.
    - Where things are: settings, meeting list and logs in `%LOCALAPPDATA%\SmartRecord`; recordings in
@@ -399,9 +400,25 @@ PyInstaller into `dist\SmartRecord\`, starts the result as a smoke test, and bui
 `winget install JRSoftware.InnoSetup`; without it you get a zip of the program instead (it runs from any
 folder). The build takes about a minute.
 
+**Light update: `build_simple.bat`.** The program itself is only two exe files (about 6 MB each, its code is
+packed inside them); the rest of the full setup (about 40 MB) is Python, the libraries and ffmpeg. When none of
+those changed since the last full setup, run **`build_simple.bat`** instead of `build.bat`: same tests, build and
+smoke test, but the installer it makes, `dist\SmartRecord-Update-<version>.exe`, holds only `SmartRecord.exe`,
+`SmartRecord-cli.exe` and the window's icon file.
+
+- Run it on a PC that already has SmartRecord installed with a full setup: it replaces those files in the same
+  folder. Settings, meetings and the Task Scheduler entries stay. Without such an installation (or if the
+  installed program was packed with another Python) it refuses and asks for the full setup first.
+- Enough while there is no new library with DLLs or `.pyd` files (a pure-Python one is packed inside the exe
+  files), no other Python or PyInstaller version, no new ffmpeg and no new data file in `packaging\SmartRecord.spec`.
+  Otherwise build and install the full setup with `build.bat`.
+- It registers nothing: the full setup's uninstaller keeps working, and Windows Settings > Apps keeps showing
+  the version of the last full setup (the window's title has the real one).
+
 - Change the version in `smartrecord\__init__.py` before building a new release.
 - The recipes are `packaging\SmartRecord.spec` (PyInstaller: `SmartRecord.exe` window and
-  `SmartRecord-cli.exe` console in one folder, ffmpeg bundled) and `packaging\SmartRecord.iss` (installer).
+  `SmartRecord-cli.exe` console in one folder, ffmpeg bundled), `packaging\SmartRecord.iss` (installer) and
+  `packaging\SmartRecord-update.iss` (the update installer).
 - The bundled ffmpeg is a GPL build. `packaging\THIRD-PARTY-NOTICES.txt` is installed next to the program:
   keep it with any copy you pass on, and check the license terms before distributing SmartRecord publicly.
 
@@ -411,6 +428,7 @@ folder). The build takes about a minute.
 SmartRecord.bat      start (window) / command line, from the source code
 setup.bat            one-time setup of the source-code environment
 build.bat            builds the installer: dist\SmartRecord-Setup-<version>.exe
+build_simple.bat     builds the small update installer (the exe files only): dist\SmartRecord-Update-<version>.exe
 config.json          settings (the installed program keeps its files in %LOCALAPPDATA%\SmartRecord)
 local.json           this PC's own copy of the meetings it scheduled (not in git: it holds passcodes)
 recordings.json      which recording file belongs to a meeting (on this PC; used by the Upload button)
@@ -428,7 +446,7 @@ browser\             temporary data of a browser window, deleted at the end of e
 server\              the meeting list and the common settings on a web host (PHP, for o2switch): api.php (what SmartRecord
                      talks to), index.php (the web page), config.sample.php; it is uploaded to the host, not installed
                      (server\README.md)
-packaging\           PyInstaller recipe, Inno Setup script, icon generator, notices (used by build.bat)
+packaging\           PyInstaller recipe, Inno Setup scripts (full and update), icon generator, notices (used by build.bat)
 tests\               unit tests: .venv\Scripts\python -m unittest discover -s tests -t .
                      (the tests of server\ need PHP, those of its page also Node.js: without them they are skipped)
 ```

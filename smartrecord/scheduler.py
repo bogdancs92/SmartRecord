@@ -1,4 +1,4 @@
-"""Windows Task Scheduler entries, and the meetings this computer records.
+"""Windows Task Scheduler entries, the start with Windows, and the meetings this computer records.
 
 Each meeting assigned to this computer has a task "SmartRecord\\<id>" that runs `SmartRecord.exe join <id>` a few
 minutes before the meeting, even if SmartRecord is closed, and wakes the PC from sleep if needed. The meeting list is
@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import winreg
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -73,6 +74,41 @@ def launch(*args: str) -> subprocess.Popen:
         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
         close_fds=True,
     )
+
+
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"  # the programs Windows starts at sign-in
+AUTOSTART_NAME = "SmartRecord"
+
+
+def autostart_command() -> str:
+    """What Windows runs at sign-in: this copy's window, started the way the meetings start (the same program, in the
+    same folder). A start entry cannot set the folder, so cmd starts the program there, as SmartRecord.bat does."""
+    program, lead = program_command()
+    return subprocess.list2cmdline(["cmd", "/c", "start", "", "/D", str(config.PROGRAM_DIR), program, *lead])
+
+
+def autostart_entry() -> str | None:
+    """The command Windows runs at sign-in under the name SmartRecord, or None when there is no such entry."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+            return str(winreg.QueryValueEx(key, AUTOSTART_NAME)[0])
+    except OSError:
+        return None
+
+
+def autostart_enabled() -> bool:
+    """True when Windows starts THIS copy at sign-in. An entry that starts another copy does not count."""
+    return autostart_entry() == autostart_command()
+
+
+def set_autostart(enabled: bool) -> None:
+    """Makes Windows start this copy at sign-in, or stops it. The entry is per user: no administrator needed.
+    Turning it off leaves an entry that starts another copy alone."""
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, autostart_command())
+        elif autostart_enabled():
+            winreg.DeleteValue(key, AUTOSTART_NAME)
 
 
 def parse_when(text: str, now: datetime | None = None) -> datetime:
