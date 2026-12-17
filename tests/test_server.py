@@ -599,6 +599,48 @@ def page_script():
     return re.search(r'<script nonce="<\?= \$nonce \?>">(.*?)</script>', page, re.S).group(1).replace("<?= $api ?>", '"/api.php"')
 
 
+class PushTests(unittest.TestCase):
+    """Notifications on the phones: the key they need, the subscriptions the server keeps, and what the page offers."""
+
+    def setUp(self):
+        self.server = Server(self)
+
+    def call(self, method, path, body=None, key=KEY):
+        return call_server(self.server, method, path, body, key, None)
+
+    SUBSCRIPTION = {"endpoint": "https://push.example.test/send/abc",
+                    "keys": {"p256dh": "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM",
+                             "auth": "tBHItJI5svbpez7KI4CCXg"}}
+
+    def test_the_phone_gets_the_public_key_only_with_the_server_key(self):
+        self.assertEqual(self.call("GET", "/api.php?push=key", key=None)[0], 401)
+        status, answer, body = self.call("GET", "/api.php?push=key")
+        self.assertEqual(status, 200)
+        self.assertRegex(body["key"], r"^[A-Za-z0-9_-]{87}$")  # the 65 bytes of an uncompressed P-256 point
+
+    def test_a_phone_subscribes_with_a_lead_time_from_1_to_60_minutes_and_can_leave(self):
+        self.assertEqual(self.call("POST", "/api.php?push=subscribe", {"subscription": self.SUBSCRIPTION, "minutes": 10})[0], 200)
+        for minutes in (0, 61, "10", None):
+            status, _, _ = self.call("POST", "/api.php?push=subscribe", {"subscription": self.SUBSCRIPTION, "minutes": minutes})
+            self.assertEqual(status, 400, minutes)
+        plain_web = dict(self.SUBSCRIPTION, endpoint="http://push.example.test/send/abc")
+        self.assertEqual(self.call("POST", "/api.php?push=subscribe", {"subscription": plain_web, "minutes": 5})[0], 400)
+        self.assertEqual(self.call("POST", "/api.php?push=unsubscribe", {"endpoint": self.SUBSCRIPTION["endpoint"]})[0], 200)
+
+    def test_the_notify_command_is_not_offered_on_the_web(self):
+        self.assertEqual(self.call("POST", "/api.php?push=notify", {})[0], 400)
+        self.assertEqual(self.call("GET", "/api.php?push=subscribe")[0], 405)
+
+    def test_the_page_is_an_app_with_a_manifest_and_a_service_worker(self):
+        status, answer, body = self.call("GET", "/?manifest")
+        self.assertEqual(status, 200)
+        self.assertIn("application/manifest+json", answer.getheader("Content-Type"))
+        self.assertEqual(body["display"], "standalone")
+        self.assertEqual([icon["sizes"] for icon in body["icons"]], ["192x192", "512x512"])
+        self.assertIn("manifest-src 'self'", self.call("GET", "/")[1].getheader("Content-Security-Policy"))
+        self.assertTrue((SERVER / "sw.js").is_file())
+
+
 class PageTests(unittest.TestCase):
     """The web page, as the host sends it: its policy lets the page work, and lets nothing else run."""
 
@@ -633,7 +675,8 @@ class PageTests(unittest.TestCase):
         self.assertEqual(re.findall(r"\sstyle\s*=", markup), [], "an inline style cannot apply")
         self.assertNotIn("javascript:", page)
         for address in re.findall(r'(?<![\w-])(?:src|href|action)="([^"]*)"', markup):  # (not data-action)
-            self.assertTrue(address.startswith("data:"), f"{address} is loaded from elsewhere")
+            same_site = not re.match(r"[a-z][a-z0-9+.-]*:|//", address)  # relative: the manifest, the icon
+            self.assertTrue(address.startswith("data:") or same_site, f"{address} is loaded from elsewhere")
         self.assertNotRegex(page, r"@import|url\(\s*['\"]?(?:https?:)?//")
         self.assertEqual(answer.getheader("X-Frame-Options"), "DENY")
         self.assertEqual(answer.getheader("X-Content-Type-Options"), "nosniff")
@@ -649,7 +692,8 @@ class PageTests(unittest.TestCase):
 
     def test_the_form_offers_the_repeats_of_the_program(self):
         page = self.get()[1]
-        self.assertEqual(re.findall(r'<option value="(\w+)">([^<]+)</option>', page), list(scheduler.REPEATS.items()))
+        options = re.findall(r'<option value="(\w+)">([^<]+)</option>', page)
+        self.assertEqual([option for option in options if option[0] in scheduler.REPEATS], list(scheduler.REPEATS.items()))
 
 
 @unittest.skipUnless(NODE, "Node.js was not found: the script of the web page is not run")

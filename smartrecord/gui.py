@@ -160,6 +160,7 @@ class App(tk.Tk):
         self._recordings: dict[str, recordings.Entry] = {}  # the file of a meeting that is over, by id
         self._uploads: dict[str, int] = {}  # meeting id -> percent, while its upload runs
         self._uploaded_urls: dict[str, str] = {}  # an upload that finished but whose list line is not reloaded yet
+        self._session_was_running = False  # to notice the moment a recording session ends (its file is then uploadable)
         self._dots = {state: self._make_dot(color) for state, color in DOT_COLORS.items()}
         self._activity_dots = {kind: self._make_dot(color) for kind, color in ACTIVITY_COLORS.items()}
         self._build_form()
@@ -637,7 +638,13 @@ class App(tk.Tk):
     def _poll_status(self) -> None:
         self._follow_when_done_file()  # a recording session clears the choice once it has done it
         icon = tray.IDLE
-        if winutil.session_running():
+        running = winutil.session_running()
+        if self._session_was_running and not running:
+            # The session has saved its file and let go of the lock: the list must show its Upload button now,
+            # not at the next minute's look.
+            self.refresh()
+        self._session_was_running = running
+        if running:
             text, icon = "● Recording session running", tray.WAITING
             try:
                 status = json.loads(config.STATUS_FILE.read_text(encoding="utf-8"))

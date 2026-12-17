@@ -18,10 +18,21 @@ $nonce = base64_encode(random_bytes(16));
 $api = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/index.php')), '/') . '/api.php';
 $api = json_encode($api, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
 
+if (isset($_GET['manifest'])) {  // the app manifest: Add to Home screen (Android, iPhone) reads it from here
+    header('Content-Type: application/manifest+json; charset=utf-8');
+    header('Cache-Control: no-cache');
+    echo json_encode(['name' => 'SmartRecord', 'short_name' => 'SmartRecord', 'start_url' => './', 'scope' => './',
+        'display' => 'standalone', 'background_color' => '#f3f5f8', 'theme_color' => '#f3f5f8',
+        'icons' => [['src' => './icon-192.png', 'sizes' => '192x192', 'type' => 'image/png'],
+            ['src' => './icon-512.png', 'sizes' => '512x512', 'type' => 'image/png']]],
+        JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
+    exit;
+}
 header('Content-Type: text/html; charset=utf-8');
 header('Cache-Control: no-store');
-header("Content-Security-Policy: default-src 'none'; connect-src 'self'; img-src data:; style-src 'nonce-$nonce'; "
-    . "script-src 'nonce-$nonce'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+header("Content-Security-Policy: default-src 'none'; connect-src 'self'; img-src 'self' data:; style-src 'nonce-$nonce'; "
+    . "script-src 'nonce-$nonce'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; "
+    . "frame-ancestors 'none'");
 header('X-Frame-Options: DENY');
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: no-referrer');
@@ -35,6 +46,11 @@ header('Referrer-Policy: no-referrer');
 <meta name="theme-color" content="#f3f5f8" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#12151a" media="(prefers-color-scheme: dark)">
 <meta name="robots" content="noindex, nofollow">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SmartRecord">
+<link rel="manifest" href="?manifest">
+<link rel="apple-touch-icon" href="icon-192.png">
 <title>SmartRecord</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23cf2f2f'/%3E%3C/svg%3E">
 <style nonce="<?= $nonce ?>">
@@ -274,6 +290,27 @@ details[open] > summary { margin-bottom: .25rem; }
               </div>
             </div>
           </details>
+        </section>
+
+        <section aria-labelledby="h-phone">
+          <h2 id="h-phone">Notifications on a phone</h2>
+          <form class="panel form" id="phone-form" novalidate>
+            <p class="hint wide">Install this page on the phone: on Android, the menu then <strong>Install app</strong> (or Add to Home screen); on an iPhone, Share then <strong>Add to Home Screen</strong>, and open SmartRecord from there. Then turn the notifications on, in that app.</p>
+            <label class="wide">
+              <span class="label-text">Tell me this many minutes before each meeting starts</span>
+              <select id="phone-minutes">
+                <option value="1">1 minute</option><option value="5">5 minutes</option><option value="10" selected>10 minutes</option>
+                <option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option>
+              </select>
+            </label>
+            <p class="error wide" id="phone-error" role="alert"></p>
+            <p class="hint wide" id="phone-note" role="status"></p>
+            <div class="wide">
+              <button type="button" class="primary" data-action="phone-on" data-key="phone-on:" id="phone-on">Turn notifications on</button>
+              <button type="button" data-action="phone-test" data-key="phone-test:" id="phone-test" disabled>Send a test</button>
+              <button type="button" class="quiet danger" data-action="phone-off" data-key="phone-off:" id="phone-off" disabled>Turn off</button>
+            </div>
+          </form>
         </section>
 
         <section aria-labelledby="h-settings">
@@ -1050,6 +1087,114 @@ settingsForm.addEventListener('submit', async event => {
   if (saved) $('settings-note').textContent = 'Saved.';
 });
 
+// -- notifications on a phone ------------------------------------------------------------------------------------
+//
+// The phone takes a subscription from the browser (Web Push) and gives it to api.php, which sends the notifications
+// (api.php notify, every minute). The service worker (sw.js) shows them. Nothing is kept in the page but that the
+// phone is on (the browser keeps the subscription itself).
+
+/** Calls api.php?push=... with the key. GET when no body is given. */
+async function pushRequest(action, body) {
+  const headers = {Accept: 'application/json', 'X-SmartRecord-Key': state.key};
+  if (body !== undefined) Object.assign(headers, {'Content-Type': 'application/json'});
+  let res;
+  try {
+    res = await fetch(`${API}?push=${action}`, {
+      method: body === undefined ? 'GET' : 'POST', headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store', credentials: 'omit', redirect: 'error',
+      signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
+    });
+  } catch { throw new Error('The server cannot be reached.'); }
+  let data = null;
+  try { data = JSON.parse(await res.text()); } catch { /* not JSON: said below */ }
+  if (res.ok && isObject(data)) return data;
+  if (res.status === 401) throw new Refused();
+  throw new Error(isObject(data) && typeof data.error === 'string' ? data.error : `The server answered ${res.status}.`);
+}
+
+/** The public key of the server, as the browser wants it (bytes). */
+const keyBytes = text => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+
+/** The service worker of this folder, if the phone has it (null on a browser without notifications). */
+async function phoneRegistration() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return null;
+  return (await navigator.serviceWorker.getRegistration('./')) || null;
+}
+
+/** Shows whether notifications are on for this phone, and which buttons can be used. */
+async function showPhone() {
+  const note = $('phone-note');
+  const reg = await phoneRegistration();
+  const sub = reg ? await reg.pushManager.getSubscription() : null;
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  let text = sub ? 'Notifications are on for this phone.' : 'Notifications are off for this phone.';
+  if (ios && !installed) text += ' On an iPhone, they work only from the app on the Home Screen (see above).';
+  note.textContent = text;
+  $('phone-on').disabled = false;
+  $('phone-test').disabled = !sub;
+  $('phone-off').disabled = !sub;
+}
+
+async function turnPhoneOn() {
+  const problem = $('phone-error');
+  problem.textContent = '';
+  $('phone-note').textContent = 'Asking the browser…';
+  try {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      throw new Error('This browser cannot send notifications. On an iPhone, add SmartRecord to the Home Screen and open it from there.');
+    }
+    if (await Notification.requestPermission() !== 'granted') {
+      throw new Error('Notifications are not allowed for this page: allow them in the browser or phone settings, then try again.');
+    }
+    const reg = await navigator.serviceWorker.register('./sw.js');
+    await navigator.serviceWorker.ready;
+    const {key} = await pushRequest('key');
+    const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: keyBytes(key)});
+    await pushRequest('subscribe', {subscription: sub.toJSON(), minutes: Number($('phone-minutes').value)});
+    await showPhone();
+    $('phone-note').textContent = `Notifications are on: this phone is told ${$('phone-minutes').value} minutes before each meeting starts.`;
+  } catch (err) {
+    if (err instanceof Refused) return signOut('The key was refused: sign in again.');
+    problem.textContent = err.message;
+    await showPhone();
+  }
+}
+
+async function testPhone() {
+  const problem = $('phone-error');
+  problem.textContent = '';
+  try {
+    const reg = await phoneRegistration();
+    const sub = reg && await reg.pushManager.getSubscription();
+    if (!sub) throw new Error('Turn the notifications on first.');
+    await pushRequest('test', {subscription: sub.toJSON(), minutes: Number($('phone-minutes').value)});
+    $('phone-note').textContent = 'The test was sent: it should appear on the phone within a minute.';
+  } catch (err) {
+    if (err instanceof Refused) return signOut('The key was refused: sign in again.');
+    problem.textContent = err.message;
+  }
+}
+
+async function turnPhoneOff() {
+  const problem = $('phone-error');
+  problem.textContent = '';
+  try {
+    const reg = await phoneRegistration();
+    const sub = reg && await reg.pushManager.getSubscription();
+    if (sub) {
+      await pushRequest('unsubscribe', {endpoint: sub.endpoint});
+      await sub.unsubscribe();
+    }
+    await showPhone();
+    $('phone-note').textContent = 'Notifications are off for this phone.';
+  } catch (err) {
+    if (err instanceof Refused) return signOut('The key was refused: sign in again.');
+    problem.textContent = err.message;
+  }
+}
+
 // -- what the person does -----------------------------------------------------------------------------------------
 
 document.addEventListener('click', event => {
@@ -1073,6 +1218,9 @@ document.addEventListener('click', event => {
     showChannel();
     focusKey('settings-load:');
   }
+  else if (action === 'phone-on') turnPhoneOn();
+  else if (action === 'phone-test') testPhone();
+  else if (action === 'phone-off') turnPhoneOff();
   else if (action === 'list-load') chooseFile('list');
   else if (action === 'list-download') { if (state.list) download(`smartrecord-meetings-${today()}.json`, state.list); }
   else if (action === 'list-load-yes') replaceList(control);
@@ -1115,7 +1263,9 @@ document.addEventListener('visibilitychange', () => {
 });
 
 showChannel();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 if (state.key) view('app');
+if (state.key) showPhone();
 refresh().then(() => { if (state.list) loadSettings(); });
 })();
 </script>

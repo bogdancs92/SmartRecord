@@ -91,7 +91,12 @@ function settings(): array
             . ' characters');
     }
     $dir = is_array($config) ? ($config['data_dir'] ?? '') : '';
-    return ['key' => $key, 'data_dir' => rtrim(is_string($dir) && $dir !== '' ? $dir : __DIR__ . '/data', '/\\')];
+    $zone = is_array($config) ? ($config['timezone'] ?? 'Europe/Paris') : 'Europe/Paris';
+    if (!is_string($zone) || !in_array($zone, timezone_identifiers_list(), true)) {
+        throw new SetupError('timezone in config.php must be a timezone name, for example Europe/Paris');
+    }
+    return ['key' => $key, 'timezone' => $zone,
+        'data_dir' => rtrim(is_string($dir) && $dir !== '' ? $dir : __DIR__ . '/data', '/\\')];
 }
 
 // -- what a meeting list is ---------------------------------------------------------------------------------------
@@ -414,6 +419,354 @@ function save_wrong_keys(string $dir, array $all, int $now): void
     }
 }
 
+// -- notifications on the phones ----------------------------------------------------------------------------------
+//
+// A phone that installed the page (Add to Home screen) subscribes to Web Push: the browser gives a subscription
+// (where to send, and the keys to encrypt with), and api.php stores it in data/push.php, next to the list. Every minute
+// a cron job runs `php api.php notify` (command line only, never the web): for each meeting whose next start is less
+// than the chosen number of minutes away, each subscribed phone gets one notification. Nothing is sent twice for the
+// same start, which is remembered in the same file. The keys are made on the first use (VAPID, the standard that
+// proves the server to the push service); no library is needed: PHP's openssl and curl do the work.
+
+const PUSH_FILE = 'push.php';
+const PUSH_CONTACT = 'https://github.com/bogdancs92/SmartRecord';  // where a push service may write about this server
+const PUSH_TTL = 3600;             // seconds a push service keeps a message for a phone that is off
+const PUSH_JWT_SECONDS = 43200;    // how long a signature is valid (12 hours)
+const PUSH_LEAD_MINUTES = [1, 60]; // the lead time a phone may choose
+const PUSH_MEMORY = 172800;        // sent starts are remembered for two days
+
+function b64url_encode(string $bin): string
+{
+    return rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
+}
+
+/** The bytes of a base64url text, or null when it is not one. */
+function b64url_decode(string $text): ?string
+{
+    $bin = base64_decode(strtr($text, '-_', '+/') . str_repeat('=', (4 - strlen($text) % 4) % 4), true);
+    return $bin === false ? null : $bin;
+}
+
+/** The public key of a P-256 key pair as the browsers use it: the 65 bytes of the uncompressed point. */
+function ec_point($key): string
+{
+    $ec = openssl_pkey_get_details($key)['ec'] ?? null;
+    if (!is_array($ec)) {
+        throw new RuntimeException('the push keys cannot be read: the openssl extension is needed');
+    }
+    return "\x04" . str_pad($ec['x'], 32, "\0", STR_PAD_LEFT) . str_pad($ec['y'], 32, "\0", STR_PAD_LEFT);
+}
+
+function new_ec_key()
+{
+    $key = openssl_pkey_new(['curve_name' => 'prime256v1', 'private_key_type' => OPENSSL_KEYTYPE_EC]);
+    if ($key === false) {
+        throw new RuntimeException('the push keys cannot be made: the openssl extension of PHP is needed');
+    }
+    return $key;
+}
+
+/** What is kept for the push service: the keys, the phones and the starts already sent. Call with the lock held. */
+function push_state(string $dir): array
+{
+    $state = ['vapid' => null, 'subscriptions' => [], 'sent' => []];
+    $file = $dir . '/' . PUSH_FILE;
+    if (!is_file($file)) {
+        return $state;
+    }
+    $text = @file_get_contents($file);
+    if ($text === false) {
+        throw new DamagedList('the stored notifications cannot be read');
+    }
+    if (strncmp($text, GUARD, strlen(GUARD)) === 0) {
+        $text = (string) substr($text, strlen(GUARD));
+    }
+    $found = json_decode($text, true);
+    if (!is_array($found)) {  // never replaced by an empty one: that would forget the keys of the phones
+        throw new DamagedList('the stored notifications cannot be used: fix or delete data/' . PUSH_FILE);
+    }
+    return array_merge($state, $found);
+}
+
+/** Writes the state in one step. Call with the lock held. */
+function push_save(string $dir, array $state): void
+{
+    $file = $dir . '/' . PUSH_FILE;
+    $temp = $dir . '/push.tmp.php';
+    if (file_put_contents($temp, GUARD . json_encode($state, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)) === false
+        || !rename($temp, $file)) {
+        @unlink($temp);
+        throw new RuntimeException('the notifications could not be saved');
+    }
+}
+
+/** The public key the phones subscribe with; the keys are made the first time. Call with the lock held. */
+function push_keys(string $dir, array &$state): array
+{
+    if (!is_array($state['vapid'] ?? null)) {
+        $key = new_ec_key();
+        openssl_pkey_export($key, $pem);
+        $state['vapid'] = ['private' => $pem, 'public' => b64url_encode(ec_point($key))];
+        push_save($dir, $state);
+    }
+    return $state['vapid'];
+}
+
+/** The DER of a P-256 signature (SEQUENCE of two INTEGERs) as the 64 raw bytes JWT wants. */
+function der_to_raw(string $der): string
+{
+    $raw = '';
+    $pos = 2;  // a P-256 signature is shorter than 128 bytes: the short length form
+    for ($i = 0; $i < 2; $i++) {
+        $len = ord($der[$pos + 1]);
+        $raw .= str_pad(ltrim(substr($der, $pos + 2, $len), "\0"), 32, "\0", STR_PAD_LEFT);
+        $pos += 2 + $len;
+    }
+    return $raw;
+}
+
+/** The Authorization header that proves to the push service that this server sent the message. */
+function vapid_authorization(string $endpoint, array $vapid, int $now): string
+{
+    $url = parse_url($endpoint);
+    $audience = $url['scheme'] . '://' . $url['host'] . (isset($url['port']) ? ':' . $url['port'] : '');
+    $input = b64url_encode(json_encode(['typ' => 'JWT', 'alg' => 'ES256']))
+        . '.' . b64url_encode(json_encode(['aud' => $audience, 'exp' => $now + PUSH_JWT_SECONDS, 'sub' => PUSH_CONTACT]));
+    $key = openssl_pkey_get_private($vapid['private']);
+    if ($key === false || !openssl_sign($input, $der, $key, OPENSSL_ALGO_SHA256)) {
+        throw new RuntimeException('the push message cannot be signed');
+    }
+    return 'vapid t=' . $input . '.' . b64url_encode(der_to_raw($der)) . ', k=' . $vapid['public'];
+}
+
+/** The body of a push message, encrypted for one phone (RFC 8291, aes128gcm). */
+function push_encrypt(string $payload, string $p256dh, string $auth): string
+{
+    $phone = b64url_decode($p256dh);
+    $secret = b64url_decode($auth);
+    if ($phone === null || strlen($phone) !== 65 || $phone[0] !== "\x04" || $secret === null || strlen($secret) !== 16) {
+        throw new RuntimeException('the phone sent keys that do not fit');
+    }
+    $spki = hex2bin('3059301306072a8648ce3d020106082a8648ce3d030107034200') . $phone;
+    $phoneKey = openssl_pkey_get_public("-----BEGIN PUBLIC KEY-----\n"
+        . chunk_split(base64_encode($spki), 64, "\n") . "-----END PUBLIC KEY-----\n");
+    $ephemeral = new_ec_key();
+    $ephemeralPoint = ec_point($ephemeral);
+    $shared = openssl_pkey_derive($phoneKey, $ephemeral, 32);
+    $ikm = hash_hkdf('sha256', $shared, 32, "WebPush: info\0" . $phone . $ephemeralPoint, $secret);
+    $salt = random_bytes(16);
+    $cek = hash_hkdf('sha256', $ikm, 16, "Content-Encoding: aes128gcm\0", $salt);
+    $nonce = hash_hkdf('sha256', $ikm, 12, "Content-Encoding: nonce\0", $salt);
+    $cipher = openssl_encrypt($payload . "\x02", 'aes-128-gcm', $cek, OPENSSL_RAW_DATA, $nonce, $tag, '', 16);
+    if ($cipher === false) {
+        throw new RuntimeException('the push message cannot be encrypted');
+    }
+    return $salt . pack('N', 4096) . chr(strlen($ephemeralPoint)) . $ephemeralPoint . $cipher . $tag;
+}
+
+/** Sends one message; returns the HTTP status (0 when the push service cannot be reached). */
+function push_post(string $endpoint, string $body, array $headers): int
+{
+    if (function_exists('curl_init')) {
+        $curl = curl_init($endpoint);
+        curl_setopt_array($curl, [CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 10]);
+        curl_exec($curl);
+        $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+        curl_close($curl);
+        return $status;
+    }
+    $context = stream_context_create(['http' => ['method' => 'POST', 'header' => implode("\r\n", $headers),
+        'content' => $body, 'timeout' => 10, 'ignore_errors' => true]]);
+    @file_get_contents($endpoint, false, $context);
+    return (int) substr($http_response_header[0] ?? 'HTTP/1.1 0', 9, 3);
+}
+
+/** Sends $message (title, body, tag, url) to one phone; returns the HTTP status. */
+function push_send(array $phone, array $message, array $vapid, int $now): int
+{
+    $headers = ['TTL: ' . PUSH_TTL, 'Urgency: high', 'Content-Encoding: aes128gcm',
+        'Content-Type: application/octet-stream', 'Authorization: ' . vapid_authorization($phone['endpoint'], $vapid, $now)];
+    return push_post($phone['endpoint'], push_encrypt(json_encode($message, JSON_UNESCAPED_UNICODE), $phone['p256dh'],
+        $phone['auth']), $headers);
+}
+
+/** The start of a meeting as seconds on the clock of the meeting list (the wall clock, read as UTC). */
+function wall_start(string $text): int
+{
+    return (new DateTimeImmutable($text, new DateTimeZone('UTC')))->getTimestamp();
+}
+
+/** When the meeting starts next, on the same clock, or null when it is over: the same rules as nextStart in index.php. */
+function next_start(stdClass $meeting, int $wall): ?int
+{
+    $day = 86400;
+    $start = wall_start($meeting->start);
+    $repeat = $meeting->repeat ?? 'once';
+    if ($repeat === 'weekdays') {
+        $at = max($start, $wall - $wall % $day + $start % $day);
+        if ($at < $wall) {
+            $at += $day;
+        }
+        while (in_array((int) gmdate('w', $at), [0, 6], true)) {
+            $at += $day;
+        }
+        return $at;
+    }
+    $days = ['daily' => 1, 'weekly' => 7, 'biweekly' => 14][$repeat] ?? 0;
+    if ($days === 0) {
+        return $start >= $wall ? $start : null;
+    }
+    $step = $days * $day;
+    return $start >= $wall ? $start : $start + $step * (int) ceil(($wall - $start) / $step);
+}
+
+/** A phone is kept by a short hash of its push endpoint. */
+function phone_id(string $endpoint): string
+{
+    return substr(hash('sha256', $endpoint), 0, 32);
+}
+
+/** The subscription a phone sent (its endpoint and keys) and the lead time it chose, checked. */
+function push_phone(array $body, int $now): array
+{
+    $sub = $body['subscription'] ?? null;
+    $endpoint = is_array($sub) ? ($sub['endpoint'] ?? '') : '';
+    $keys = is_array($sub) ? ($sub['keys'] ?? null) : null;
+    if (!is_string($endpoint) || strlen($endpoint) > 2048 || strncmp($endpoint, 'https://', 8) !== 0
+        || !is_array($keys) || !is_string($keys['p256dh'] ?? null) || !is_string($keys['auth'] ?? null)) {
+        throw new BadList('the subscription of the phone is not what the browser gives');
+    }
+    $minutes = $body['minutes'] ?? null;
+    if (!is_int($minutes) || $minutes < PUSH_LEAD_MINUTES[0] || $minutes > PUSH_LEAD_MINUTES[1]) {
+        throw new BadList('"minutes" must be a whole number of minutes, from 1 to 60');
+    }
+    return ['id' => phone_id($endpoint), 'endpoint' => $endpoint, 'p256dh' => $keys['p256dh'], 'auth' => $keys['auth'],
+        'minutes' => $minutes, 'added' => $now];
+}
+
+/** The page's requests for ?push=...: key (the public key), subscribe, unsubscribe and test. */
+function handle_push(string $dir, string $action, string $method, string $raw, int $now): void
+{
+    if ($action === 'key' && $method === 'GET') {
+        $key = with_lock($dir, true, function () use ($dir): string {
+            $state = push_state($dir);
+            return push_keys($dir, $state)['public'];
+        });
+        reply(200, encode(['key' => $key]));
+        return;
+    }
+    if ($method !== 'POST') {
+        fail(405, 'use GET for ?push=key and POST for the other notification requests', ['Allow' => 'GET, POST']);
+        return;
+    }
+    if (!in_array($action, ['subscribe', 'unsubscribe', 'test'], true)) {
+        fail(400, 'unknown notification request: use key, subscribe, unsubscribe or test');
+        return;
+    }
+    try {
+        $body = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        if (!is_array($body)) {
+            throw new BadList('the request must be a JSON object');
+        }
+        if ($action === 'unsubscribe') {
+            $endpoint = $body['endpoint'] ?? '';
+            if (!is_string($endpoint)) {
+                throw new BadList('"endpoint" must be text');
+            }
+            with_lock($dir, true, function () use ($dir, $endpoint): void {
+                $state = push_state($dir);
+                unset($state['subscriptions'][phone_id($endpoint)]);
+                push_save($dir, $state);
+            });
+            reply(200, encode(['ok' => true]));
+            return;
+        }
+        $phone = push_phone($body, $now);
+        if ($action === 'subscribe') {
+            with_lock($dir, true, function () use ($dir, $phone): void {
+                $state = push_state($dir);
+                push_keys($dir, $state);
+                $state['subscriptions'][$phone['id']] = $phone;
+                push_save($dir, $state);
+            });
+            reply(200, encode(['ok' => true]));
+            return;
+        }
+        // test: one message to this phone only
+        $vapid = with_lock($dir, true, function () use ($dir): array {
+            $state = push_state($dir);
+            return push_keys($dir, $state);
+        });
+        $status = push_send($phone, ['title' => 'SmartRecord', 'body' => 'Notifications are on for this phone.',
+            'tag' => 'test'], $vapid, $now);
+        if ($status < 200 || $status > 299) {
+            fail(502, 'the push service did not take the message (answer ' . $status . '): turn the notifications off and on');
+            return;
+        }
+        reply(200, encode(['ok' => true]));
+    } catch (JsonException | BadList $e) {
+        fail(400, $e->getMessage());
+    }
+}
+
+/**
+ * Sends the notifications that are due: each phone, for each meeting whose next start is within the minutes the phone
+ * chose and has not been announced yet. Command line only (`php api.php notify`, once a minute). Returns the lines to
+ * print.
+ */
+function push_notify(string $dir, string $zone, int $now): array
+{
+    return with_lock($dir, true, function () use ($dir, $zone, $now): array {
+        $state = push_state($dir);
+        if ($state['subscriptions'] === []) {
+            return ['no phone subscribed'];
+        }
+        $vapid = push_keys($dir, $state);
+        $meetings = load_list($dir, 'list')->meetings;
+        $wall = $now + (new DateTimeZone($zone))->getOffset(new DateTimeImmutable('@' . $now));
+        $report = [];
+        foreach ($state['subscriptions'] as $id => $phone) {
+            foreach ($meetings as $meeting) {
+                $at = next_start($meeting, $wall);
+                if ($at === null || $at - $wall > $phone['minutes'] * 60) {
+                    continue;
+                }
+                $mark = $phone['id'] . '|' . $meeting->id . '|' . $at;
+                if (isset($state['sent'][$mark])) {
+                    continue;
+                }
+                $minutes = max(0, (int) ceil(($at - $wall) / 60));
+                $message = [
+                    'title' => $minutes === 0 ? $meeting->title . ': starting now'
+                        : $meeting->title . ': in ' . $minutes . ' min',
+                    'body' => gmdate('H:i', $at) . (($meeting->computer ?? '') !== '' ? ' · ' . $meeting->computer : ''),
+                    'tag' => $meeting->id . '|' . $at,
+                    'url' => './',
+                ];
+                $status = push_send($phone, $message, $vapid, $now);
+                if ($status >= 200 && $status <= 299) {
+                    $state['sent'][$mark] = $now;
+                    $report[] = 'sent to ' . substr($id, 0, 8) . ': ' . $message['title'];
+                } elseif ($status === 404 || $status === 410) {  // the phone removed the notifications: forget it
+                    unset($state['subscriptions'][$id]);
+                    $report[] = 'phone ' . substr($id, 0, 8) . ' is gone: removed';
+                    break;
+                } else {
+                    $report[] = 'not sent to ' . substr($id, 0, 8) . ' (answer ' . $status . '): tried again next minute';
+                }
+            }
+        }
+        foreach ($state['sent'] as $mark => $when) {
+            if ($when < $now - PUSH_MEMORY) {
+                unset($state['sent'][$mark]);
+            }
+        }
+        push_save($dir, $state);
+        return $report === [] ? ['nothing due'] : $report;
+    });
+}
+
 // -- the request --------------------------------------------------------------------------------------------------
 
 function reply(int $status, string $body, array $headers = []): void
@@ -499,6 +852,10 @@ function handle(): void
             fail(401, 'the key is missing or wrong', ['WWW-Authenticate' => 'Bearer realm="SmartRecord"']);
             return;
         }
+        if (isset($_GET['push'])) {  // the notifications on the phones (see handle_push)
+            handle_push($settings['data_dir'], (string) $_GET['push'], $method, $raw, $now);
+            return;
+        }
         $doc = $_GET['doc'] ?? 'list';  // after the key: what is not for everybody is not described to everybody
         if (!is_string($doc) || !isset(DOCS[$doc])) {
             fail(400, 'unknown document: leave "doc" out for the meeting list, or use doc=settings');
@@ -540,4 +897,15 @@ function handle(): void
 
 if (PHP_SAPI !== 'cli') {  // included by a command-line script (the tests), the file only defines its functions
     handle();
+}
+if (PHP_SAPI === 'cli' && ($argv[1] ?? '') === 'notify') {  // cron: php api.php notify, once a minute
+    try {
+        $settings = settings();
+        foreach (push_notify($settings['data_dir'], $settings['timezone'], time()) as $line) {
+            echo $line, "\n";
+        }
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'notify: ' . $e->getMessage() . "\n");
+        exit(1);
+    }
 }

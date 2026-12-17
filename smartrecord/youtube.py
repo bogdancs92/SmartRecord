@@ -158,10 +158,15 @@ def _failure(exc: urllib.error.HTTPError) -> YouTubeError:
     except OSError:
         body = ""
     try:
-        error = json.loads(body)["error"]
-        message = error.get("message") or ""
-        reason = (error.get("errors") or [{}])[0].get("reason") or ""
-    except (ValueError, TypeError, KeyError, IndexError):
+        data = json.loads(body)
+        error = data["error"]
+        if isinstance(error, dict):  # YouTube API style: {"error": {"message": ..., "errors": [{"reason": ...}]}}
+            message = error.get("message") or ""
+            reason = (error.get("errors") or [{}])[0].get("reason") or ""
+        else:  # OAuth style: {"error": "invalid_grant", "error_description": "..."}
+            reason = str(error)
+            message = str(data.get("error_description") or "")
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
         message, reason = body.strip()[:500], ""
     detail = f"{reason}: {message}" if reason and message else message or f"HTTP {exc.code}"
     return YouTubeError(f"YouTube refused the request ({detail}).")

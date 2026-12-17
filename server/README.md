@@ -137,6 +137,28 @@ The settings of the computers are the second document of the same server: the sa
 `meeting_server_key`. A new server holds `{}`. A server older than this version ignores `?doc=` and answers with the
 list: SmartRecord and the page notice it and say to upload the new `api.php`.
 
+## Notifications on a phone
+
+The page is an app: on Android, **Install app** (or Add to Home screen) in the browser menu; on an iPhone, **Share**, then
+**Add to Home Screen**, then open SmartRecord from the Home Screen (iPhones take notifications only from there). Open the
+app, sign in, then in **Notifications on a phone** choose how many minutes before the start, and **Turn notifications on**.
+**Send a test** sends one message to this phone. This needs HTTPS (the address of the page starts with `https://`).
+
+What it needs on the host:
+
+- **A cron job, once a minute**, that runs the server (the command line only, never the web). In cPanel, *Cron Jobs*:
+  `* * * * * /usr/local/bin/php /home/YOUR-CPANEL-USER/public_html/smartrecord/api.php notify`. Use the path of PHP that
+  cPanel shows (it may be `/opt/cpanel/ea-php84/root/usr/bin/php`). Each line it prints is one message sent, or why one
+  was not; cPanel can mail them to you, or send them to a file with `>> /home/.../notify.log 2>&1`.
+- **The time zone** of the computers in `config.php`: `'timezone' => 'Europe/Paris'` (the default). The meeting times
+  have no zone, so the server reads them in this one.
+- The PHP `openssl` and `curl` extensions (standard on cPanel hosts).
+
+What the phone is told: for each meeting whose next start is within the chosen minutes, one notification with the title
+and the start time (and the computer). Each start is sent once. A phone that removed the notifications is forgotten.
+The keys of the notifications are made by the server the first time (in `data/push.php`, behind the same first line as
+the list): keep that file with the rest of `data/`.
+
 ## Somebody who tries keys
 
 The key is the only lock on the list. A random one of 32 letters and digits cannot be found by trying, and the server
