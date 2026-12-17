@@ -301,6 +301,11 @@ class App(tk.Tk):
         ttk.Label(row, textvariable=self.when_done_label, foreground="gray").pack(side="left", padx=(6, 0))
         self._show_when_done()
 
+        # Checked by default: the recording started here is uploaded to the YouTube channel once it is saved.
+        self.upload_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box, text="Upload to YouTube when the recording is saved", variable=self.upload_var).grid(
+            row=4, column=1, sticky="w", pady=(6, 0))
+
     def _on_when_done_chosen(self, _event=None) -> None:
         """The box was changed: the choice goes into the file that the recording session reads when it saves."""
         try:
@@ -744,8 +749,11 @@ class App(tk.Tk):
             self._warn_about(link)
         own_silence = None if silence == self._default_silence() else silence
         meeting = scheduler.adhoc_meeting(link, title or ("Meeting" if link else "Recording"), own_silence)
+        upload = ["--upload"] if self.upload_var.get() else []
+        if upload and not youtube.load_token().connected:
+            self._news("No YouTube channel is connected (Settings): this recording will not be uploaded.")
         launch("record", *([link] if link else []), "--title", meeting.title, "--silence", f"{silence:g}",
-               "--meeting-id", meeting.id)
+               "--meeting-id", meeting.id, *upload)
         # The row is added in the background so that the recording starts at once; without the row its file could
         # never be uploaded.
         self.in_background(functools.partial(scheduler.add_adhoc, meeting, self.cfg),

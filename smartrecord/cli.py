@@ -139,7 +139,8 @@ def cmd_record(args, cfg) -> int:
     if args.silence is not None:
         cfg = {**cfg, "split_after_silence_minutes": args.silence}
     return Session(cfg, title, args.link, set(args.app) if args.app else None,
-                   meeting_id=getattr(args, "meeting_id", "")).run()
+                   meeting_id=getattr(args, "meeting_id", ""),
+                   upload=getattr(args, "upload", False)).run()
 
 
 def cmd_browse(args, cfg) -> int:
@@ -285,6 +286,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--silence", type=silence_option, metavar="MINUTES",
                    help="stop recording after this many minutes without sound (default: the setting in config.json)")
     p.add_argument("--meeting-id", default="", help=argparse.SUPPRESS)  # the list's line: notes the file for Upload
+    p.add_argument("--upload", action="store_true",
+                   help="upload the recording to the YouTube channel once it is saved")
     command("stop", "stop the running recording session (stays in the meeting)")
     p = command("browse", "open a link in SmartRecord's own full-screen browser window (meeting_browser=inapp)")
     p.add_argument("url")

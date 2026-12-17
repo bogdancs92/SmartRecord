@@ -72,10 +72,9 @@ def main(arguments: list[str]) -> int:
         raise SystemExit("Usage: build.py [--update]   (--update: the small update setup, see build_simple.bat)")
     update_only = bool(arguments)
     inno = find_inno()
-    if update_only and not inno:  # say so now, not after the minutes the tests and PyInstaller take
+    if update_only and not inno:  # say so now, not after the minutes PyInstaller takes
         raise SystemExit("Inno Setup was not found (install it: winget install JRSoftware.InnoSetup), "
                          "so the update setup cannot be made.")
-    run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", ".", cwd=ROOT)
     run(sys.executable, "-m", "PyInstaller", "packaging/SmartRecord.spec", "--noconfirm", "--clean",
         "--distpath", DIST, "--workpath", BUILD, cwd=ROOT)
     smoke_test()

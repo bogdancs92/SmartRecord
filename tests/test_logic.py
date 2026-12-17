@@ -421,11 +421,37 @@ class SilenceEndsSessionTests(unittest.TestCase):
                 self.assertEqual(set(result.listened_to), {None})  # every app, not those of a browser setting
 
 
+class UploadWhenDoneTests(unittest.TestCase):
+    """The "Upload to YouTube when the recording is saved" box: the session uploads what it saved."""
+
+    def run_session(self, upload):
+        from smartrecord import session, youtube
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name, "Weekly.mp4")
+        path.write_bytes(b"video")
+        s = session.Session({}, "Weekly", upload=upload)
+        s.saved = [path]
+        token = mock.Mock(connected=True, channel_title="Channel", channel_id="UC1")
+        with mock.patch.object(youtube, "load_token", return_value=token), \
+                mock.patch.object(youtube, "upload", return_value={"id": "abc"}) as upload_call, \
+                mock.patch.object(config, "load_config", return_value={}):
+            s._upload_when_done()
+        return upload_call
+
+    def test_the_saved_recording_is_uploaded_when_the_box_is_checked(self):
+        self.assertEqual(self.run_session(upload=True).call_count, 1)
+
+    def test_nothing_is_uploaded_when_the_box_is_not_checked(self):
+        self.assertEqual(self.run_session(upload=False).call_count, 0)
+
+
 class JoinAndRecordNowTests(unittest.TestCase):
     """The "Join & record now" button; with the Link field empty it records the conference that is already open."""
 
     @staticmethod
-    def press(link, title="", silence=5.0, default_silence=5.0):
+    def press(link, title="", silence=5.0, default_silence=5.0, upload=True):
         """Presses the button with these form values; returns what it started and what it showed."""
         from types import SimpleNamespace
 
@@ -441,7 +467,8 @@ class JoinAndRecordNowTests(unittest.TestCase):
             title_var=mock.Mock(**{"get.return_value": title}), _silence_minutes=lambda: silence,
             _default_silence=lambda: default_silence, cfg={}, in_background=in_background,
             _news=mock.Mock(), refresh=mock.Mock(),
-            _warn_about=mock.Mock(), status_var=mock.Mock(), iconify=mock.Mock())
+            _warn_about=mock.Mock(), status_var=mock.Mock(), iconify=mock.Mock(),
+            upload_var=mock.Mock(**{"get.return_value": upload}))
         window._after_adhoc = lambda meeting: gui.App._after_adhoc(window, meeting)
         with mock.patch.object(gui, "launch") as launch, \
                 mock.patch.object(gui.scheduler, "add_adhoc") as add_adhoc, \
@@ -453,7 +480,7 @@ class JoinAndRecordNowTests(unittest.TestCase):
         result = self.press("https://zoom.us/j/123456789", "Weekly")
         meeting = result.add_adhoc.call_args.args[0]
         result.launch.assert_called_once_with("record", "https://zoom.us/j/123456789", "--title", "Weekly",
-                                              "--silence", "5", "--meeting-id", meeting.id)
+                                              "--silence", "5", "--meeting-id", meeting.id, "--upload")
         result.add_adhoc.assert_called_once_with(meeting, {})  # its row: the recording can be uploaded from it
         result.window._warn_about.assert_called_once_with("https://zoom.us/j/123456789")
         result.window.iconify.assert_not_called()  # the meeting opens in front of this window by itself
@@ -466,7 +493,7 @@ class JoinAndRecordNowTests(unittest.TestCase):
         result = self.press("", silence=2.5)
         meeting = result.add_adhoc.call_args.args[0]
         result.launch.assert_called_once_with("record", "--title", "Recording", "--silence", "2.5",
-                                              "--meeting-id", meeting.id)
+                                              "--meeting-id", meeting.id, "--upload")
         result.warned.assert_not_called()  # nothing asks for a link or blocks
         result.window._warn_about.assert_not_called()  # there is no link to check
         result.window.iconify.assert_called_once_with()  # out of the way: the video shows the screen

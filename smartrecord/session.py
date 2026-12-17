@@ -63,11 +63,12 @@ class Session:
     ICON_STATES = tray.STATUS_KINDS
 
     def __init__(self, cfg: dict, title: str, link: str | None = None, apps: set[str] | None = None,
-                 meeting_id: str = ""):
+                 meeting_id: str = "", upload: bool = False):
         self.cfg = cfg
         self.title = title
         self.link = link
         self.meeting_id = meeting_id  # a scheduled meeting: its saved recording is noted for the list's Upload button
+        self.upload = upload  # the window's "Upload to YouTube" box: each saved recording goes to YouTube at the end
         self.apps = {a.lower() for a in apps} if apps else None
         self.saved: list[Path] = []
         self.icon = tray.NO_ICON  # the notification-area icon, shown by run()
@@ -118,11 +119,12 @@ class Session:
         finally:
             self._close_window()  # whatever went wrong: a full-screen window has no buttons to close it with
             self.icon.close()
-            winutil.keep_awake(False)
             self._status("finished", files=[str(p) for p in self.saved])
             self.report.stop()  # before the lock is released: the next session writes its own line after this one's end
-            lock.release()
-            self._power_off_when_done()  # after the lock: the next session may start at once
+            lock.release()  # after this the next session may start at once; the upload does not need the lock
+            self._upload_when_done()  # the PC stays awake meanwhile (keep_awake below)
+            winutil.keep_awake(False)
+            self._power_off_when_done()  # after the upload: a shutdown would stop it
 
     def _run(self, lock: winutil.SessionLock) -> int:
         cfg = self.cfg
@@ -262,6 +264,36 @@ class Session:
         if not self.saved:
             log.info("No recording was made.")
         return 0 if self.saved else 1
+
+    def _upload_when_done(self) -> None:
+        """The "Upload to YouTube" box: each saved recording goes to the connected channel. A failure is only logged:
+        the file stays on this computer, and the meeting list's Upload button can still be used."""
+        if not (self.upload and self.saved):
+            return
+        from . import scheduler, youtube
+
+        cfg = config.load_config()
+        token = youtube.load_token()
+        if not token.connected:
+            log.warning("Not uploaded: no YouTube channel is connected (Settings)")
+            return
+        channel = token.channel_title or token.channel_id
+        for path in self.saved:
+            log.info("Uploading %s to YouTube ...", path.name)
+            try:
+                answer = youtube.upload(cfg, path, self.title)
+            except Exception as exc:  # noqa: BLE001 - logged; the file is kept
+                log.exception("YouTube upload failed for %s: %s", path.name, exc)
+                continue
+            video_id = str(answer.get("id") or "")
+            url = youtube.watch_url(video_id)
+            log.info("Uploaded to YouTube: %s", url)
+            if self.meeting_id:
+                try:
+                    recordings.mark_uploaded(self.meeting_id, path, url, video_id, channel)
+                    scheduler.set_youtube(self.meeting_id, url, video_id, channel, cfg)
+                except Exception as exc:  # noqa: BLE001 - the video is on YouTube; only the list line is missing
+                    log.warning("Uploaded, but the meeting list was not updated: %s", exc)
 
     def _power_off_when_done(self) -> None:
         """Once a recording is saved: does what the window's box says (config.WHEN_DONE_FILE). The choice is for one
