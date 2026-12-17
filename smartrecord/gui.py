@@ -24,7 +24,7 @@ ICON = Path(__file__).with_name("smartrecord.ico")
 ERRORS = (ValueError, scheduler.SchedulerError, config.ListError)  # shown to the user as they are
 CHECK_EVERY_MS = 60_000  # the window looks at the meeting list every minute
 # The dot in front of each meeting: has the computer it is assigned to got it?
-DOT_COLORS = {"received": "#2e9e4f", "waiting": "#f08c00", "done": "#a0a4a8", "unknown": "#a0a4a8"}
+DOT_COLORS = {"running": "#e5383b", "received": "#2e9e4f", "waiting": "#f08c00", "done": "#a0a4a8", "unknown": "#a0a4a8"}
 # The dot in front of each computer: what it is doing now. Red and amber are the colours of the icon next to the clock.
 ACTIVITY_COLORS = {"recording": "#e5383b", "waiting": "#ffb020", "stale": "#a0a4a8", "idle": "#a0a4a8",
                    "unknown": "#a0a4a8"}
@@ -420,7 +420,9 @@ class App(tk.Tk):
             [m for m in shown.meetings if self._states[m.id] == "done"], self.cfg)
         selected, top = self.tree.selection(), self.tree.yview()[0]
         self.tree.delete(*self.tree.get_children())
-        for m in sorted(shown.meetings, key=lambda m: scheduler.next_start(m) or datetime.max):
+        # A meeting being recorded now goes on top, even when its time has passed; then the others by start time.
+        for m in sorted(shown.meetings, key=lambda m: (self._states[m.id] != "running",
+                                                       scheduler.next_start(m) or datetime.max)):
             silence = m.split_after_silence_minutes
             silence = self._default_silence() if silence is None else silence
             state, text = shown.state(m)

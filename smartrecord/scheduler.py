@@ -24,7 +24,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape, unescape
 
 from . import config, recordings, winutil
-from .activity import describe as describe_activity
+from .activity import RECORDING, SAVING, WAITING, describe as describe_activity
 from .config import Meeting
 
 log = logging.getLogger(__name__)
@@ -484,9 +484,24 @@ class View:
     activity: dict[str, config.Activity] = field(default_factory=dict)  # what each computer is doing, if anything
 
     def state(self, meeting: Meeting) -> tuple[str, str]:
-        """("received" | "waiting" | "done" | "unknown", text): see delivery(). Nothing is known while the list cannot
-        be read."""
-        return ("unknown", "") if self.problem else delivery(meeting)
+        """("running" | "received" | "waiting" | "done" | "unknown", text): see delivery() and running(). Nothing is
+        known while the list cannot be read."""
+        if self.problem:
+            return "unknown", ""
+        line = self.running(meeting)
+        if line is not None:
+            return "running", describe_activity(line)[1]
+        return delivery(meeting)
+
+    def running(self, meeting: Meeting) -> config.Activity | None:
+        """The session that is recording (or about to record) this meeting right now, as its computer reports it in the
+        list. None when there is none, or when its line is out of date (the session stopped without saying so)."""
+        if not meeting.computer:
+            return None
+        line = next((a for name, a in self.activity.items() if config.same_computer(name, meeting.computer)), None)
+        if line is None or line.title != meeting.title or line.state not in (WAITING, RECORDING, SAVING):
+            return None
+        return None if describe_activity(line)[0] == "stale" else line
 
     def doing(self, computer: str) -> tuple[str, str]:
         """("recording" | "waiting" | "stale" | "idle" | "unknown", text): what a computer is doing now, see
