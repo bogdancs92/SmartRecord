@@ -161,6 +161,9 @@ class App(tk.Tk):
         self._uploads: dict[str, int] = {}  # meeting id -> percent, while its upload runs
         self._uploaded_urls: dict[str, str] = {}  # an upload that finished but whose list line is not reloaded yet
         self._session_was_running = False  # to notice the moment a recording session ends (its file is then uploadable)
+        # The last upload report of a recording session that was seen (see _follow_upload_status). What the file held
+        # when the window opened is old news, so it is not shown again.
+        self._last_upload_report = self._read_upload_report()
         self._dots = {state: self._make_dot(color) for state, color in DOT_COLORS.items()}
         self._activity_dots = {kind: self._make_dot(color) for kind, color in ACTIVITY_COLORS.items()}
         self._build_form()
@@ -640,8 +643,44 @@ class App(tk.Tk):
         except (tk.TclError, ValueError):  # the window is closing: the icon does not matter any more
             pass
 
+    @staticmethod
+    def _read_upload_report() -> str:
+        """The raw text of the status file if it is an upload report (uploading / uploaded / upload failed), else ""."""
+        try:
+            text = config.STATUS_FILE.read_text(encoding="utf-8")
+            state = json.loads(text).get("state")
+        except (OSError, ValueError, AttributeError):
+            return ""
+        return text if state in ("uploading", "uploaded", "upload failed") else ""
+
+    def _follow_upload_status(self) -> None:
+        """Shows the automatic upload of a recording session: the progress, then the watch link or the error."""
+        text = self._read_upload_report()
+        if not text or text == self._last_upload_report:
+            return
+        self._last_upload_report = text
+        report = json.loads(text)
+        meeting_id, state = report.get("meeting_id") or "", report["state"]
+        if state == "uploading":
+            if meeting_id:
+                self._uploads[meeting_id] = int(report.get("percent", 0))
+                self._update_youtube_cell(meeting_id)
+            self.youtube_var.set(f"Uploading {report.get('file', 'the recording')} to YouTube... {report.get('percent', 0)}%")
+            return
+        self._uploads.pop(meeting_id, None)
+        if state == "uploaded":
+            if meeting_id:
+                self._uploaded_urls[meeting_id] = report.get("url", "")
+                self._update_youtube_cell(meeting_id)
+            self._news(f"Uploaded to YouTube: {report.get('file', 'the recording')}")
+        else:
+            if meeting_id:
+                self._update_youtube_cell(meeting_id)
+            self._show_error(f"The upload to YouTube did not work:\n\n{report.get('error', '')}")
+
     def _poll_status(self) -> None:
         self._follow_when_done_file()  # a recording session clears the choice once it has done it
+        self._follow_upload_status()  # the automatic upload of a recording session (see session._upload_when_done)
         icon = tray.IDLE
         running = winutil.session_running()
         if self._session_was_running and not running:

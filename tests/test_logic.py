@@ -805,7 +805,8 @@ class WindowIconTests(unittest.TestCase):
 
         from smartrecord import gui
 
-        window = SimpleNamespace(_follow_when_done_file=mock.Mock(), status_var=mock.Mock(), stop_button=mock.Mock(),
+        window = SimpleNamespace(_follow_when_done_file=mock.Mock(), _follow_upload_status=mock.Mock(), _session_was_running=False,
+                                 status_var=mock.Mock(), stop_button=mock.Mock(),
                                  _show_icon=mock.Mock(), after=mock.Mock(), _poll_status=mock.Mock(),
                                  meetings={}, list_problem="", me="PC")
         with tempfile.TemporaryDirectory() as folder, \

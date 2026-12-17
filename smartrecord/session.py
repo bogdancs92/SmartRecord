@@ -280,14 +280,21 @@ class Session:
         channel = token.channel_title or token.channel_id
         for path in self.saved:
             log.info("Uploading %s to YouTube ...", path.name)
+            # The window (a separate process) follows these states in STATUS_FILE: progress, then the watch link or the error.
+            def progress(percent: int, path=path) -> None:
+                self._status("uploading", meeting_id=self.meeting_id, file=path.name, percent=percent)
+
+            progress(0)
             try:
-                answer = youtube.upload(cfg, path, self.title)
+                answer = youtube.upload(cfg, path, self.title, progress=progress)
             except Exception as exc:  # noqa: BLE001 - logged; the file is kept
                 log.exception("YouTube upload failed for %s: %s", path.name, exc)
+                self._status("upload failed", meeting_id=self.meeting_id, file=path.name, error=str(exc))
                 continue
             video_id = str(answer.get("id") or "")
             url = youtube.watch_url(video_id)
             log.info("Uploaded to YouTube: %s", url)
+            self._status("uploaded", meeting_id=self.meeting_id, file=path.name, url=url)
             if self.meeting_id:
                 try:
                     recordings.mark_uploaded(self.meeting_id, path, url, video_id, channel)
